@@ -980,3 +980,33 @@ firrtl.circuit "AltBasePathPrefixClass" {
     firrtl.propassign %out, %dut_out : !firrtl.class<@AltBasePathPrefixClassOuter(out path: !firrtl.path)>
   }
 }
+
+// A FIRRTL class whose name already ends in the class name suffix keeps that
+// name when it is lowered, so its passthroughs are recorded under it.
+//
+// CHECK-LABEL: firrtl.circuit "ClassNamedWithSuffix"
+firrtl.circuit "ClassNamedWithSuffix" {
+  // CHECK:      om.class private @Omir_Class(%basepath: !om.basepath, %alt_basepath_0: !om.basepath)
+  // CHECK:        om.path_create reference %alt_basepath_0
+  firrtl.class private @Omir_Class(out %path: !firrtl.path) {
+    %0 = firrtl.path reference distinct[0]<>
+    firrtl.propassign %path, %0 : !firrtl.path
+  }
+
+  // CHECK:      om.class private @Dut_Class(%basepath: !om.basepath, %alt_basepath_0: !om.basepath)
+  // CHECK:        om.object @Omir_Class(%basepath, %alt_basepath_0)
+  firrtl.module private @Dut(out %out: !firrtl.class<@Omir_Class(out path: !firrtl.path)>) {
+    %omir = firrtl.object @Omir_Class(out path: !firrtl.path)
+    firrtl.propassign %out, %omir : !firrtl.class<@Omir_Class(out path: !firrtl.path)>
+  }
+
+  // CHECK:      om.class @ClassNamedWithSuffix_Class(%basepath: !om.basepath)
+  // CHECK:        om.object @Dut_Class(%{{.+}}, %basepath)
+  firrtl.module @ClassNamedWithSuffix(out %out: !firrtl.class<@Omir_Class(out path: !firrtl.path)>) {
+    %a = firrtl.wire {
+      annotations = [{class = "circt.tracker", id = distinct[0]<>}]
+    } : !firrtl.uint<1>
+    %dut_out = firrtl.instance dut @Dut(out out: !firrtl.class<@Omir_Class(out path: !firrtl.path)>)
+    firrtl.propassign %out, %dut_out : !firrtl.class<@Omir_Class(out path: !firrtl.path)>
+  }
+}

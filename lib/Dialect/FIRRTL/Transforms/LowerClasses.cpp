@@ -102,10 +102,20 @@ struct PathInfoTable {
   }
 
   // Get the root modules that are passing an alternative base path through the
-  // given passthrough module.
+  // class that `loweredClassName` was lowered to.  Passthroughs are recorded
+  // under the original FIRRTL name: a module's lowered class has the class
+  // name suffix appended, a class keeps its own name, and that name may itself
+  // end in the suffix.  A module and a class cannot both claim one lowered
+  // name -- that is already a symbol redefinition -- so a name recorded as-is
+  // is a class's own name and must not be stripped.
   llvm::iterator_range<const StringAttr *>
-  getRootsForPassthrough(StringAttr passthroughModuleName) const {
-    auto it = altBasePathsPassthroughs.find(passthroughModuleName);
+  getRootsForPassthrough(StringAttr loweredClassName) const {
+    auto it = altBasePathsPassthroughs.find(loweredClassName);
+    if (it == altBasePathsPassthroughs.end() &&
+        loweredClassName.getValue().ends_with(kClassNameSuffix))
+      it = altBasePathsPassthroughs.find(StringAttr::get(
+          loweredClassName.getContext(),
+          loweredClassName.getValue().drop_back(kClassNameSuffix.size())));
     assert(it != altBasePathsPassthroughs.end() &&
            "expected passthrough module to already exist");
     return llvm::make_range(it->second.begin(), it->second.end());
@@ -1943,18 +1953,13 @@ struct PathOpConversion : public OpConversionPattern<firrtl::PathOp> {
     // If we are using an alternative base path for this path, get it from the
     // passthrough port on the enclosing class.
     if (auto altBasePathModule = pathInfo.altBasePathModule) {
-      // Get the original name of the parent. At this point both FIRRTL classes
-      // and modules have been converted to OM classes, but we need to look up
-      // based on the parent's original name.
+      // At this point both FIRRTL classes and modules have been converted to OM
+      // classes, so the lookup goes through the parent's lowered name.
       auto parent = op->getParentOfType<om::ClassOp>();
-      auto parentName = parent.getName();
-      if (parentName.ends_with(kClassNameSuffix))
-        parentName = parentName.drop_back(kClassNameSuffix.size());
-      auto originalParentName = StringAttr::get(op->getContext(), parentName);
 
       // Get the base paths passing through the parent.
-      auto altBasePaths =
-          pathInfoTable.getRootsForPassthrough(originalParentName);
+      auto altBasePaths = pathInfoTable.getRootsForPassthrough(
+          StringAttr::get(op->getContext(), parent.getName()));
       assert(!altBasePaths.empty() && "expected passthrough base paths");
 
       // Find the base path passthrough that was associated with this path.
