@@ -43,6 +43,9 @@ using namespace mlir;
 using namespace circt;
 using namespace circt::firrtl;
 
+/// The suffix to append to lowered module names.
+static constexpr StringRef kClassNameSuffix = "_Class";
+
 namespace {
 
 /// Helper class which holds a hierarchical path op reference and a pointer to
@@ -115,9 +118,16 @@ struct PathInfoTable {
     auto altBasePaths = altBasePathsPassthroughs.lookup(moduleNameAttr);
     auto parent = instance->getParentOfType<om::ClassOp>();
 
+    // An alternative base path root is a hardware module, so the class it
+    // lowered to is its name plus the class name suffix.
+    StringRef parentName = parent.getName();
+    StringRef parentModuleName;
+    if (parentName.ends_with(kClassNameSuffix))
+      parentModuleName = parentName.drop_back(kClassNameSuffix.size());
+
     // Handle each alternative base path for instances of this module-like.
     for (auto [i, altBasePath] : llvm::enumerate(altBasePaths)) {
-      if (parent.getName().starts_with(altBasePath)) {
+      if (parentModuleName == altBasePath.getValue()) {
         // If we are passing down from the root, take the root base path.
         result.push_back(instance->getBlock()->getArgument(0));
       } else {
@@ -144,9 +154,6 @@ private:
   // base paths from their parents to a sequence of the parents' module names.
   DenseMap<StringAttr, SmallVector<StringAttr>> altBasePathsPassthroughs;
 };
-
-/// The suffix to append to lowered module names.
-static constexpr StringRef kClassNameSuffix = "_Class";
 
 /// Helper class to capture details about a property.
 struct Property {
