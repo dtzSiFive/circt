@@ -138,3 +138,37 @@ firrtl.circuit "AltBasePathStrandedInstance" {
     firrtl.instance a @A()
   }
 }
+
+// -----
+
+// A local target reached through an alternative base path is spelled by the
+// leading instances from the top of the hierarchy down to it, so a module on
+// that path with more than one instance leaves the target unspellable.
+
+firrtl.circuit "LocalAltBasePathMultipleInstantiation" {
+  firrtl.class private @Omir(out %path: !firrtl.path) {
+    %0 = firrtl.path reference distinct[0]<>
+    firrtl.propassign %path, %0 : !firrtl.path
+  }
+
+  firrtl.module private @Dut(out %out: !firrtl.class<@Omir(out path: !firrtl.path)>) {
+    %omir = firrtl.object @Omir(out path: !firrtl.path)
+    firrtl.propassign %out, %omir : !firrtl.class<@Omir(out path: !firrtl.path)>
+  }
+
+  firrtl.module private @Target() {
+    // expected-error @below {{unable to uniquely resolve target due to multiple instantiation}}
+    %a = firrtl.wire {
+      annotations = [{class = "circt.tracker", id = distinct[0]<>}]
+    } : !firrtl.uint<1>
+  }
+
+  firrtl.module @LocalAltBasePathMultipleInstantiation(out %out: !firrtl.class<@Omir(out path: !firrtl.path)>) {
+    %dut_out = firrtl.instance dut @Dut(out out: !firrtl.class<@Omir(out path: !firrtl.path)>)
+    firrtl.propassign %out, %dut_out : !firrtl.class<@Omir(out path: !firrtl.path)>
+    // expected-note @below {{instance here}}
+    firrtl.instance target0 @Target()
+    // expected-note @below {{instance here}}
+    firrtl.instance target1 @Target()
+  }
+}

@@ -489,6 +489,17 @@ LogicalResult PathTracker::runOnModule() {
   return success();
 }
 
+/// Report a target that cannot be spelled because a module on the path to it is
+/// instantiated more than once.
+static InFlightDiagnostic emitMultipleInstantiation(Location loc,
+                                                    InstanceGraphNode *node) {
+  auto diag = mlir::emitError(loc) << "unable to uniquely resolve target due "
+                                      "to multiple instantiation";
+  for (auto *use : node->uses())
+    diag.attachNote(use->getInstance().getLoc()) << "instance here";
+  return diag;
+}
+
 FailureOr<bool>
 PathTracker::getOrComputeNeedsAltBasePath(Location loc, StringAttr moduleName,
                                           FModuleOp owningModule,
@@ -497,6 +508,10 @@ PathTracker::getOrComputeNeedsAltBasePath(Location loc, StringAttr moduleName,
   auto it = needsAltBasePathCache.find({moduleName, owningModule});
   if (it != needsAltBasePathCache.end())
     return it->second;
+  // The ambiguity this walk is allowed to ignore, if it turns out the walk is
+  // not load-bearing.  Only the first one is kept; it is the one to report.
+  InstanceGraphNode *ambiguous = nullptr;
+
   bool needsAltBasePath = false;
   auto *node = instanceGraph.lookup(moduleName);
   while (true) {
@@ -511,18 +526,27 @@ PathTracker::getOrComputeNeedsAltBasePath(Location loc, StringAttr moduleName,
       needsAltBasePath = true;
       break;
     }
-    // If there is more than one instance of this module, and the target is
-    // non-local, then the path operation is ambiguous, which is an error.
-    if (isNonLocal && !node->hasOneUse()) {
-      auto diag = mlir::emitError(loc)
-                  << "unable to uniquely resolve target due "
-                     "to multiple instantiation";
-      for (auto *use : node->uses())
-        diag.attachNote(use->getInstance().getLoc()) << "instance here";
-      return diag;
+    // If there is more than one instance of this module, the leading part of
+    // the path cannot be spelled.  A non-local target always spells it, so
+    // that is an error here; a local target may not, so hold the ambiguity
+    // until the walk says whether it does.
+    if (!node->hasOneUse()) {
+      if (isNonLocal)
+        return emitMultipleInstantiation(loc, node);
+      if (!ambiguous)
+        ambiguous = node;
     }
     node = (*node->usesBegin())->getParent();
   }
+
+  // A local target reached through an alternative base path is spelled by the
+  // leading instances this walk names, so an ambiguity on it is the same error
+  // the non-local target gets.  A local target rooted at the owning module
+  // names no leading instance, so the walk is only used to decide that, and
+  // the ambiguity is not observable.
+  if (needsAltBasePath && ambiguous)
+    return emitMultipleInstantiation(loc, ambiguous);
+
   needsAltBasePathCache[{moduleName, owningModule}] = needsAltBasePath;
   return needsAltBasePath;
 }
