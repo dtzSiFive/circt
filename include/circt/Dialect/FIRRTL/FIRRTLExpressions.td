@@ -65,6 +65,10 @@ class FIRRTLExprOp<string mnemonic, list<Trait> traits = []> :
       auto type = inferReturnType(operands, attrs, properties, regions, loc);
       if (!type)
         return failure();
+      // Every expression carries the join of its operands' layer colors.
+      type = impl::joinOperandColors(type, operands, loc);
+      if (!type)
+        return failure();
       results.push_back(type);
       return success();
     }
@@ -1059,6 +1063,7 @@ def VerbatimExprOp : FIRRTLOp<"verbatim.expr",
   let arguments = (ins StrAttr:$text, Variadic<AnyType>:$substitutions,
                        DefaultValuedAttr<NameRefArrayAttr,"{}">:$symbols);
   let results = (outs FIRRTLBaseType:$result);
+  let hasVerifier = 1;
   let assemblyFormat = [{
     $text (`(` $substitutions^ `)`)?
     `:` functional-type($substitutions, $result) attr-dict
@@ -1095,6 +1100,7 @@ def VerbatimWireOp : FIRRTLOp<"verbatim.wire",
   let arguments = (ins StrAttr:$text, Variadic<AnyType>:$substitutions,
                        DefaultValuedAttr<NameRefArrayAttr,"{}">:$symbols);
   let results = (outs FIRRTLBaseType:$result);
+  let hasVerifier = 1;
   let assemblyFormat = [{
     $text (`(` $substitutions^ `)`)?
     `:` functional-type($substitutions, $result) attr-dict
@@ -1127,6 +1133,7 @@ def UninferredResetCastOp : FIRRTLOp<"resetCast", [HasCustomSSAName, Pure, SameG
   }];
   let arguments = (ins AnyResetType:$input);
   let results = (outs AnyResetType:$result);
+  let hasVerifier = 1;
   let hasFolder = 1;
   let assemblyFormat =
     "$input attr-dict `:` functional-type($input, $result)";

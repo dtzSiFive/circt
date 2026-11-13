@@ -34,6 +34,7 @@ def GenericIntrinsicOp : FIRRTLOp<"int.generic",
   );
 
   let results = (outs Optional<PassiveType>:$result);
+  let hasVerifier = 1;
   let assemblyFormat = "$intrinsic custom<ParameterList>($parameters) ($operands^)? attr-dict-with-keyword `:` functional-type($operands, $result)";
 }
 
@@ -103,6 +104,7 @@ def ClockGateIntrinsicOp : FIRRTLOp<"int.clock_gate", [Pure]> {
                        NonConstUInt1Type:$enable,
                        Optional<NonConstUInt1Type>:$test_enable);
   let results = (outs NonConstClockType:$output);
+  let hasVerifier = 1;
   let hasFolder = 1;
   let hasCanonicalizeMethod = 1;
   let assemblyFormat = [{
@@ -124,6 +126,7 @@ def ClockInverterIntrinsicOp : FIRRTLOp<"int.clock_inv", [Pure]> {
 
   let arguments = (ins NonConstClockType:$input);
   let results = (outs NonConstClockType:$output);
+  let hasVerifier = 1;
   let assemblyFormat = "$input attr-dict";
 }
 
@@ -140,6 +143,7 @@ def ClockDividerIntrinsicOp : FIRRTLOp<"int.clock_div", [Pure]> {
 
   let arguments = (ins NonConstClockType:$input, I64Attr:$pow2);
   let results = (outs NonConstClockType:$output);
+  let hasVerifier = 1;
   let assemblyFormat = "$input `by` $pow2 attr-dict";
 }
 
@@ -188,6 +192,7 @@ def IsXIntrinsicOp : FIRRTLOp<"int.isX",
 
   let arguments = (ins FIRRTLBaseType:$arg);
   let results = (outs NonConstUInt1Type:$result);
+  let hasVerifier = 1;
   let hasFolder = 1;
   let assemblyFormat = "$arg attr-dict `:` type($arg)";
 }
@@ -204,6 +209,7 @@ def HasBeenResetIntrinsicOp : FIRRTLOp<"int.has_been_reset", [Pure]> {
   }];
   let arguments = (ins NonConstClockType:$clock, AnyResetType:$reset);
   let results = (outs NonConstUInt1Type:$result);
+  let hasVerifier = 1;
   let hasFolder = 1;
   let assemblyFormat = "$clock `,` $reset attr-dict `:` type($reset)";
 }

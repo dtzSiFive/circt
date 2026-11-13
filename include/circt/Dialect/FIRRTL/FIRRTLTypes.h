@@ -308,6 +308,30 @@ bool isLeaflessEnum(FIRRTLType type);
 /// Return true if `type` is or contains a leafless enum.
 bool containsLeaflessEnum(FIRRTLType type);
 
+/// Walk two types in parallel to where they stop branching together: bundles
+/// and enums field by field when their field counts agree, vectors of one
+/// length by their element type, and aliases by the type they name.  An enum
+/// with no leaf is not walked into.  `fn` gets each pair of types the walk
+/// stops at, the path of field names to them, and whether an odd number of
+/// flipped fields lies on that path.  The walk stops at the first failure.
+LogicalResult walkTypePairs(
+    FIRRTLType a, FIRRTLType b,
+    llvm::function_ref<LogicalResult(FIRRTLType, FIRRTLType, StringRef, bool)>
+        fn);
+
+/// Return true if replacing a value of `oldType` by a value of `newType` obeys
+/// the gain-only law: leafwise, every color of the old type is at most the
+/// color of the corresponding leaf of the new type.  Where the two shapes do
+/// not correspond there is no leaf pairing to check, so the conservative
+/// statement is used instead: every leaf of the new type must be at least as
+/// colored as every leaf of the old one.
+///
+/// This is the predicate a fold or a rewrite must satisfy to be
+/// color-preserving.  It is deliberately not an equality: a replacement may
+/// hand back MORE color than it was given, which is the direction that keeps
+/// the value inside the layers it already lived in.
+bool preservesColors(Type oldType, Type newType);
+
 /// Return true if the type has zero bit width.
 bool hasZeroBitWidth(FIRRTLType type);
 

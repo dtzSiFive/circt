@@ -61,4 +61,187 @@ firrtl.circuit "Test" {
       out %out: !firrtl.bundle<opcode: uint<7>, globalId: colored<uint<128>, @Debug>>) {
     firrtl.connect %out, %in : !firrtl.bundle<opcode: uint<7>, globalId: colored<uint<128>, @Debug>>, !firrtl.bundle<opcode: uint<7>, globalId: colored<uint<128>, @Debug>>
   }
+
+  // Gain-only: an uncolored source may drive a colored destination, and an
+  // ancestor color may drive a descendant color.
+  // CHECK-LABEL: firrtl.module @Gain
+  firrtl.module @Gain(in %src: !firrtl.uint<8>) {
+    %w = firrtl.wire : !firrtl.colored<uint<8>, @DV>
+    firrtl.connect %w, %src : !firrtl.colored<uint<8>, @DV>, !firrtl.uint<8>
+    %t = firrtl.wire : !firrtl.colored<uint<8>, @DV::@Trace>
+    firrtl.connect %t, %w : !firrtl.colored<uint<8>, @DV::@Trace>, !firrtl.colored<uint<8>, @DV>
+  }
+
+  // A colored field behind a flip flows the other way, so the gain-only check
+  // swaps sides on it: here the uncolored half drives the colored half.
+  // CHECK-LABEL: firrtl.module @FlippedField
+  firrtl.module @FlippedField() {
+    %a = firrtl.wire : !firrtl.bundle<v flip: colored<uint<8>, @DV>>
+    %b = firrtl.wire : !firrtl.bundle<v flip: uint<8>>
+    firrtl.connect %b, %a : !firrtl.bundle<v flip: uint<8>>, !firrtl.bundle<v flip: colored<uint<8>, @DV>>
+  }
+
+  // An expression carries the join of its operands' colors.
+  // CHECK-LABEL: firrtl.module @Join
+  firrtl.module @Join(in %a: !firrtl.uint<8>, in %b: !firrtl.colored<uint<8>, @DV>) {
+    // CHECK: firrtl.add %a, %b : (!firrtl.uint<8>, !firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<9>, @DV>
+    %add = firrtl.add %a, %b : (!firrtl.uint<8>, !firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<9>, @DV>
+    // CHECK: firrtl.sub {{.*}} -> !firrtl.colored<uint<9>, @DV>
+    %sub = firrtl.sub %a, %b : (!firrtl.uint<8>, !firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<9>, @DV>
+    // CHECK: firrtl.and {{.*}} -> !firrtl.colored<uint<8>, @DV>
+    %and = firrtl.and %a, %b : (!firrtl.uint<8>, !firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<8>, @DV>
+    // CHECK: firrtl.or {{.*}} -> !firrtl.colored<uint<8>, @DV>
+    %or = firrtl.or %a, %b : (!firrtl.uint<8>, !firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<8>, @DV>
+    // CHECK: firrtl.xor {{.*}} -> !firrtl.colored<uint<8>, @DV>
+    %xor = firrtl.xor %a, %b : (!firrtl.uint<8>, !firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<8>, @DV>
+    // CHECK: firrtl.not %b : (!firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<8>, @DV>
+    %not = firrtl.not %b : (!firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<8>, @DV>
+    // CHECK: firrtl.bits %b 3 to 0 : (!firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<4>, @DV>
+    %bits = firrtl.bits %b 3 to 0 : (!firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<4>, @DV>
+    // CHECK: firrtl.cat {{.*}} -> !firrtl.colored<uint<16>, @DV>
+    %cat = firrtl.cat %a, %b : (!firrtl.uint<8>, !firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<16>, @DV>
+    // CHECK: firrtl.eq {{.*}} -> !firrtl.colored<uint<1>, @DV>
+    %eq = firrtl.eq %a, %b : (!firrtl.uint<8>, !firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<1>, @DV>
+    // A colored condition colors the whole mux.
+    // CHECK: firrtl.mux({{.*}}) : (!firrtl.colored<uint<1>, @DV>, !firrtl.uint<8>, !firrtl.uint<8>) -> !firrtl.colored<uint<8>, @DV>
+    %mux = firrtl.mux(%eq, %a, %a) : (!firrtl.colored<uint<1>, @DV>, !firrtl.uint<8>, !firrtl.uint<8>) -> !firrtl.colored<uint<8>, @DV>
+  }
+
+  // A subfield or subindex result is the element type, which already carries
+  // the element's color; nothing has to be recovered by walking back to the
+  // declaration.
+  // CHECK-LABEL: firrtl.module @Subaccess
+  firrtl.module @Subaccess(in %i: !firrtl.uint<2>, in %ci: !firrtl.colored<uint<2>, @DV>) {
+    %s = firrtl.wire : !firrtl.bundle<x: uint<7>, y: colored<uint<8>, @DV>>
+    // CHECK: %[[Y:.+]] = firrtl.subfield %s[y] : !firrtl.bundle<x: uint<7>, y: colored<uint<8>, @DV>>
+    %y = firrtl.subfield %s[y] : !firrtl.bundle<x: uint<7>, y: colored<uint<8>, @DV>>
+    // CHECK: %[[X:.+]] = firrtl.subfield %s[x] : !firrtl.bundle<x: uint<7>, y: colored<uint<8>, @DV>>
+    %x = firrtl.subfield %s[x] : !firrtl.bundle<x: uint<7>, y: colored<uint<8>, @DV>>
+    %v = firrtl.wire : !firrtl.vector<colored<uint<8>, @Debug>, 4>
+    // CHECK: firrtl.subindex %v[1] : !firrtl.vector<colored<uint<8>, @Debug>, 4>
+    %v1 = firrtl.subindex %v[1] : !firrtl.vector<colored<uint<8>, @Debug>, 4>
+    // A dynamic index the read depends on colors the read.
+    %u = firrtl.wire : !firrtl.vector<uint<8>, 4>
+    // CHECK: firrtl.subaccess %u[%ci] : !firrtl.vector<uint<8>, 4>, !firrtl.colored<uint<2>, @DV>
+    %ua = firrtl.subaccess %u[%ci] : !firrtl.vector<uint<8>, 4>, !firrtl.colored<uint<2>, @DV>
+  }
+
+  // A register may be more colored than its clock, reset and reset value, never
+  // less: each of them may gain color into the register.
+  // CHECK-LABEL: firrtl.module @Registers
+  firrtl.module @Registers(in %clk: !firrtl.clock, in %rst: !firrtl.uint<1>, in %d: !firrtl.uint<8>) {
+    %dvClk = firrtl.wire : !firrtl.colored<clock, @DV>
+    %dvRst = firrtl.wire : !firrtl.colored<asyncreset, @DV>
+    %dvVal = firrtl.wire : !firrtl.colored<uint<8>, @DV>
+    // CHECK: firrtl.reg %clk : !firrtl.clock, !firrtl.colored<uint<8>, @DV>
+    %a = firrtl.reg %clk : !firrtl.clock, !firrtl.colored<uint<8>, @DV>
+    // CHECK: firrtl.reg %dvClk : !firrtl.colored<clock, @DV>, !firrtl.colored<uint<8>, @DV>
+    %b = firrtl.reg %dvClk : !firrtl.colored<clock, @DV>, !firrtl.colored<uint<8>, @DV>
+    // CHECK: firrtl.reg %dvClk : !firrtl.colored<clock, @DV>, !firrtl.colored<uint<8>, @DV::@Trace>
+    %c = firrtl.reg %dvClk : !firrtl.colored<clock, @DV>, !firrtl.colored<uint<8>, @DV::@Trace>
+    // CHECK: firrtl.regreset %dvClk, %dvRst, %d
+    %e = firrtl.regreset %dvClk, %dvRst, %d : !firrtl.colored<clock, @DV>, !firrtl.colored<asyncreset, @DV>, !firrtl.uint<8>, !firrtl.colored<uint<8>, @DV>
+    // CHECK: firrtl.regreset %clk, %rst, %dvVal
+    %f = firrtl.regreset %clk, %rst, %dvVal : !firrtl.clock, !firrtl.uint<1>, !firrtl.colored<uint<8>, @DV>, !firrtl.colored<uint<8>, @DV::@Trace>
+    // A partially colored register takes a reset value colored the same way,
+    // or less.
+    %mixed = firrtl.wire : !firrtl.bundle<a: uint<8>, b: colored<uint<8>, @DV>>
+    // CHECK: firrtl.regreset %clk, %rst, %mixed
+    %g = firrtl.regreset %clk, %rst, %mixed : !firrtl.clock, !firrtl.uint<1>, !firrtl.bundle<a: uint<8>, b: colored<uint<8>, @DV>>, !firrtl.bundle<a: uint<8>, b: colored<uint<8>, @DV>>
+    %plain = firrtl.wire : !firrtl.bundle<a: uint<8>, b: uint<8>>
+    // CHECK: firrtl.regreset %clk, %rst, %plain
+    %h = firrtl.regreset %clk, %rst, %plain : !firrtl.clock, !firrtl.uint<1>, !firrtl.bundle<a: uint<8>, b: uint<8>>, !firrtl.bundle<a: uint<8>, b: colored<uint<8>, @DV>>
+  }
+
+  // An op that spells its own result type may spell more color than its
+  // operands carry, never less.
+  // CHECK-LABEL: firrtl.module @SpelledResults
+  firrtl.module @SpelledResults(in %clock: !firrtl.clock, in %en: !firrtl.uint<1>, in %u: !firrtl.uint<8>) {
+    %w = firrtl.wire : !firrtl.colored<uint<8>, @DV>
+    %b = firrtl.wire : !firrtl.bundle<a: uint<4>, b: colored<uint<4>, @DV>>
+    // CHECK: firrtl.bitcast %w : (!firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<8>, @DV>
+    %0 = firrtl.bitcast %w : (!firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<8>, @DV>
+    // CHECK: firrtl.bitcast %b : (!firrtl.bundle<a: uint<4>, b: colored<uint<4>, @DV>>) -> !firrtl.colored<uint<8>, @DV::@Trace>
+    %1 = firrtl.bitcast %b : (!firrtl.bundle<a: uint<4>, b: colored<uint<4>, @DV>>) -> !firrtl.colored<uint<8>, @DV::@Trace>
+    // CHECK: firrtl.bitcast %u : (!firrtl.uint<8>) -> !firrtl.colored<uint<8>, @DV>
+    %2 = firrtl.bitcast %u : (!firrtl.uint<8>) -> !firrtl.colored<uint<8>, @DV>
+    // CHECK: firrtl.int.generic "circt_sizeof" %w : (!firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<32>, @DV>
+    %3 = firrtl.int.generic "circt_sizeof" %w : (!firrtl.colored<uint<8>, @DV>) -> !firrtl.colored<uint<32>, @DV>
+    // An uncolored clock gate is untouched.
+    // CHECK: firrtl.int.clock_gate %clock, %en
+    %4 = firrtl.int.clock_gate %clock, %en
+  }
+
+  // An alias declared around a colored leaf keeps its name.  Coloring an
+  // alias changes the type it names, so the name is dropped, as with const.
+  // CHECK-LABEL: firrtl.module @Aliases
+  firrtl.module @Aliases(in %u: !firrtl.uint<8>) {
+    // CHECK: %a = firrtl.wire : !firrtl.alias<Foo, colored<uint<8>, @DV>>
+    %a = firrtl.wire : !firrtl.alias<Foo, colored<uint<8>, @DV>>
+    // CHECK: %b = firrtl.wire : !firrtl.colored<uint<8>, @DV>
+    %b = firrtl.wire : !firrtl.colored<alias<Foo, uint<8>>, @DV>
+    // CHECK: firrtl.connect %a, %u
+    firrtl.connect %a, %u : !firrtl.alias<Foo, colored<uint<8>, @DV>>, !firrtl.uint<8>
+    // CHECK: firrtl.connect %b, %a
+    firrtl.connect %b, %a : !firrtl.colored<uint<8>, @DV>, !firrtl.alias<Foo, colored<uint<8>, @DV>>
+  }
+
+  // An enum's tag has no color of its own.  Reading it collapses the enum to
+  // one leaf, colored with the join of the variants' colors.
+  // CHECK-LABEL: firrtl.module @Enums
+  firrtl.module @Enums(in %x: !firrtl.uint<8>) {
+    %sel = firrtl.wire : !firrtl.colored<uint<1>, @DV>
+    %ea = firrtl.enumcreate a(%x) : (!firrtl.uint<8>) -> !firrtl.enum<a: uint<8>, b: uint<8>>
+    %eb = firrtl.enumcreate b(%x) : (!firrtl.uint<8>) -> !firrtl.enum<a: uint<8>, b: uint<8>>
+    %m = firrtl.mux(%sel, %ea, %eb) : (!firrtl.colored<uint<1>, @DV>, !firrtl.enum<a: uint<8>, b: uint<8>>, !firrtl.enum<a: uint<8>, b: uint<8>>) -> !firrtl.enum<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>>
+    %t = firrtl.istag %m a : !firrtl.enum<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>>
+    %o = firrtl.wire : !firrtl.colored<uint<1>, @DV>
+    // CHECK: firrtl.connect %o, %{{.+}} : !firrtl.colored<uint<1>, @DV>
+    firrtl.connect %o, %t : !firrtl.colored<uint<1>, @DV>
+    %x0 = firrtl.tagextract %m : !firrtl.enum<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>>
+    %o1 = firrtl.wire : !firrtl.colored<uint<1>, @DV>
+    // CHECK: firrtl.connect %o1, %{{.+}} : !firrtl.colored<uint<1>, @DV>
+    firrtl.connect %o1, %x0 : !firrtl.colored<uint<1>, @DV>
+    %e = firrtl.wire : !firrtl.enum<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>>
+    // CHECK: firrtl.connect %e, %{{.+}} : !firrtl.enum
+    firrtl.connect %e, %m : !firrtl.enum<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>>
+    // A match on a colored enum colors what its arms drive.
+    firrtl.match %e : !firrtl.enum<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>> {
+      case a(%v) {
+        // CHECK: firrtl.connect %o, %c1_ui1
+        %c = firrtl.constant 1 : !firrtl.uint<1>
+        firrtl.connect %o, %c : !firrtl.colored<uint<1>, @DV>, !firrtl.uint<1>
+      }
+      case b(%w) {
+      }
+    }
+  }
+
+  // A condition colors a connect only when it lies between the connect and
+  // the declaration it drives.  A wire declared under a colored `when` and
+  // driven there does not depend on the condition.
+  // CHECK-LABEL: firrtl.module @WhenLocal
+  firrtl.module @WhenLocal(in %x: !firrtl.uint<8>) {
+    %c = firrtl.wire : !firrtl.colored<uint<1>, @DV>
+    %sink = firrtl.wire : !firrtl.colored<uint<8>, @DV>
+    firrtl.when %c : !firrtl.colored<uint<1>, @DV> {
+      %t = firrtl.wire : !firrtl.uint<8>
+      // CHECK: firrtl.connect %t, %x
+      firrtl.connect %t, %x : !firrtl.uint<8>, !firrtl.uint<8>
+      // CHECK: firrtl.connect %sink, %t
+      firrtl.connect %sink, %t : !firrtl.colored<uint<8>, @DV>, !firrtl.uint<8>
+    }
+  }
+
+  // A colored index may select which element is written when what is written
+  // in it is at least as colored, whatever the element's other fields are.
+  // CHECK-LABEL: firrtl.module @SubaccessField
+  firrtl.module @SubaccessField(in %x: !firrtl.uint<8>) {
+    %i = firrtl.wire : !firrtl.colored<uint<1>, @DV>
+    %v = firrtl.wire : !firrtl.vector<bundle<p: uint<8>, q: colored<uint<8>, @DV>>, 2>
+    %e = firrtl.subaccess %v[%i] : !firrtl.vector<bundle<p: uint<8>, q: colored<uint<8>, @DV>>, 2>, !firrtl.colored<uint<1>, @DV>
+    %q = firrtl.subfield %e[q] : !firrtl.bundle<p: colored<uint<8>, @DV>, q: colored<uint<8>, @DV>>
+    // CHECK: firrtl.connect %{{.+}}, %x : !firrtl.colored<uint<8>, @DV>, !firrtl.uint<8>
+    firrtl.connect %q, %x : !firrtl.colored<uint<8>, @DV>, !firrtl.uint<8>
+  }
 }

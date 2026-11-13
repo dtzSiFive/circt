@@ -1854,12 +1854,125 @@ static LogicalResult verifyProbeType(RefType refType, Location loc,
   return success();
 }
 
+/// The join of the colors of the colored conditions and layerblocks around an
+/// operation, up to but not including `stop`.  Defined with the connect
+/// checks.
+static std::optional<SymbolRefAttr> getContextColor(Operation *op,
+                                                    Block *stop = nullptr);
+
+/// A statement happens where everything it reads exists, under every
+/// condition and layerblock around it, so those colors must have a join.
+/// Connects have their own check.
+static LogicalResult verifyStatementColors(Operation *op) {
+  if (op->getNumResults() != 0 || isa<FConnectLike>(op))
+    return success();
+  bool colored = llvm::any_of(op->getOperandTypes(),
+                              [](Type type) { return containsColor(type); });
+  if (!colored && isa<FModuleOp>(op->getParentOp()))
+    return success();
+  auto color = getContextColor(op);
+  for (auto type : op->getOperandTypes()) {
+    if (!color)
+      break;
+    auto firrtlType = type_dyn_cast<FIRRTLType>(type);
+    if (!firrtlType || !firrtlType.containsColor())
+      continue;
+    auto ceil = getCeilColor(firrtlType);
+    color = ceil ? joinColors(*color, *ceil) : std::nullopt;
+  }
+  if (color)
+    return success();
+  return op->emitOpError() << "reads values, or is under conditions or "
+                              "layerblocks, with sibling layer colors, which "
+                              "have no join";
+}
+
+/// Verify that every layer color written in a type names a real layer.  A
+/// color can appear on any base type at any depth, and the dialect has no
+/// general symbol-use hook for types, so the walk is done here.
+static LogicalResult verifyColorSymbolUses(Type type, Location loc,
+                                           CircuitOp circuitOp,
+                                           SymbolTableCollection &symbolTable,
+                                           const Twine &start) {
+  auto firrtlType = type_dyn_cast<FIRRTLType>(type);
+  if (!firrtlType || !firrtlType.containsColor())
+    return success();
+
+  auto checkColor = [&](SymbolRefAttr color) -> LogicalResult {
+    if (!color)
+      return success();
+    auto *layerOp = symbolTable.lookupSymbolIn(circuitOp, color);
+    if (!layerOp)
+      return emitError(loc) << start << " is colored with layer '" << color
+                            << "', but this layer was not defined";
+    if (!isa<LayerOp>(layerOp)) {
+      auto diag = emitError(loc) << start << " is colored with '" << color
+                                 << "', but that symbol does not refer to a '"
+                                 << LayerOp::getOperationName() << "' op";
+      return diag.attachNote(layerOp->getLoc()) << "symbol refers to this op";
+    }
+    return success();
+  };
+
+  // NOLINTBEGIN(misc-no-recursion)
+  std::function<LogicalResult(FIRRTLType)> walk =
+      [&](FIRRTLType type) -> LogicalResult {
+    if (!type.containsColor())
+      return success();
+    if (failed(checkColor(type.getColor())))
+      return failure();
+    if (auto bundle = type_dyn_cast<BundleType>(type)) {
+      for (auto &element : bundle)
+        if (failed(walk(element.type)))
+          return failure();
+      return success();
+    }
+    if (auto bundle = type_dyn_cast<OpenBundleType>(type)) {
+      for (auto &element : bundle)
+        if (failed(walk(element.type)))
+          return failure();
+      return success();
+    }
+    if (auto vector = type_dyn_cast<FVectorType>(type))
+      return walk(vector.getElementType());
+    if (auto vector = type_dyn_cast<OpenVectorType>(type))
+      return walk(vector.getElementType());
+    if (auto enumType = type_dyn_cast<FEnumType>(type)) {
+      // The variants of an enum share their storage and one tag, so they
+      // exist together or not at all.
+      auto ceil = getCeilColor(enumType);
+      if (!ceil || *ceil != getFloorColor(enumType))
+        return emitError(loc)
+               << start << " has an enum whose variants differ in layer color";
+      for (auto &element : enumType)
+        if (failed(walk(element.type)))
+          return failure();
+      return success();
+    }
+    if (auto ref = type_dyn_cast<RefType>(type))
+      return walk(ref.getType());
+    if (auto lhs = type_dyn_cast<LHSType>(type))
+      return walk(lhs.getType());
+    if (auto alias = type_dyn_cast<BaseTypeAliasType>(type))
+      return walk(alias.getInnerType());
+    return success();
+  };
+  // NOLINTEND(misc-no-recursion)
+
+  return walk(firrtlType);
+}
+
 static LogicalResult verifyPortSymbolUses(FModuleLike module,
                                           SymbolTableCollection &symbolTable) {
   // verify types in ports.
   auto circuitOp = module->getParentOfType<CircuitOp>();
   for (size_t i = 0, e = module.getNumPorts(); i < e; ++i) {
     auto type = module.getPortType(i);
+
+    if (failed(verifyColorSymbolUses(
+            type, module.getPortLocation(i), circuitOp, symbolTable,
+            Twine("port '") + module.getPortName(i) + "'")))
+      return failure();
 
     if (auto refType = type_dyn_cast<RefType>(type)) {
       if (failed(verifyProbeType(
@@ -1903,6 +2016,25 @@ LogicalResult FModuleOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
     if (!symbolTable.lookupSymbolIn(circuitOp, cast<SymbolRefAttr>(layer)))
       return emitOpError() << "enables undefined layer '" << layer << "'";
   }
+
+  // A color can be on the type of any value, and the dialect has no general
+  // symbol-use hook for types, so the module checks its own body.  On an
+  // uncolored design this costs one bit test per op, because containsColor is
+  // a recursive type property.
+  auto result = getBodyBlock()->walk([&](Operation *op) {
+    if (failed(verifyStatementColors(op)))
+      return WalkResult::interrupt();
+    for (auto value : op->getResults()) {
+      if (failed(verifyColorSymbolUses(
+              value.getType(), op->getLoc(), circuitOp, symbolTable,
+              Twine("the result of this '") + op->getName().getStringRef() +
+                  "' op")))
+        return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  if (result.wasInterrupted())
+    return failure();
 
   return success();
 }
@@ -3859,8 +3991,177 @@ static LogicalResult verifyInitialAttr(Operation *op, FIRRTLBaseType regType,
   return success();
 }
 
+//===----------------------------------------------------------------------===//
+// Layer colors of declaration operands
+//===----------------------------------------------------------------------===//
+
+/// The layer of the innermost layerblock around `op`, or null outside one.
+/// Hardware inside a layerblock exists only where the layer does, so it is at
+/// least this colored whatever its type says.  Layerblocks nest along the
+/// layer tree, so the innermost one is the join of all of them.
+static SymbolRefAttr getRegionColor(Operation *op) {
+  for (auto *parent = op->getParentOp(); parent && !isa<FModuleOp>(parent);
+       parent = parent->getParentOp())
+    if (auto layerBlock = dyn_cast<LayerBlockOp>(parent))
+      return layerBlock.getLayerName();
+  return {};
+}
+
+/// Append a field name to a diagnostic path.
+static void appendFieldPath(SmallVectorImpl<char> &path, StringRef name) {
+  if (!path.empty())
+    path.push_back('.');
+  path.append(name.begin(), name.end());
+}
+
+/// Find the first leaf of `type` that is less colored than `color`, walking
+/// the leaves the way the floor color does, and append its field path to
+/// `path`.  Returns the leaf's color, or nullopt if every leaf is at least
+/// `color`.  The type must not contain aliases.
+// NOLINTBEGIN(misc-no-recursion)
+static std::optional<SymbolRefAttr>
+findLeafBelowColor(FIRRTLBaseType type, SymbolRefAttr color,
+                   SmallVectorImpl<char> &path) {
+  auto findIn = [&](FIRRTLBaseType element,
+                    StringRef name) -> std::optional<SymbolRefAttr> {
+    auto size = path.size();
+    appendFieldPath(path, name);
+    if (auto found = findLeafBelowColor(element, color, path))
+      return found;
+    path.resize(size);
+    return std::nullopt;
+  };
+  if (auto bundle = type_dyn_cast<BundleType>(type)) {
+    for (auto &element : bundle)
+      if (auto found = findIn(element.type, element.name.getValue()))
+        return found;
+    return std::nullopt;
+  }
+  if (auto enumType = type_dyn_cast<FEnumType>(type)) {
+    for (auto &element : enumType)
+      if (auto found = findIn(element.type, element.name.getValue()))
+        return found;
+    return std::nullopt;
+  }
+  if (auto vector = type_dyn_cast<FVectorType>(type)) {
+    if (vector.getNumElements() == 0)
+      return std::nullopt;
+    return findLeafBelowColor(vector.getElementType(), color, path);
+  }
+  auto leaf = type.getColor();
+  if (isColorAtMost(color, leaf))
+    return std::nullopt;
+  return leaf;
+}
+
+// NOLINTEND(misc-no-recursion)
+
+/// Find the first pair of corresponding leaves where the leaf of `src` is
+/// more colored than the leaf of `dst`, and append its field path to `path`.
+/// Returns the two colors, source first.
+static std::optional<std::pair<SymbolRefAttr, SymbolRefAttr>>
+findLeafLosingColor(FIRRTLBaseType dst, FIRRTLBaseType src,
+                    SmallVectorImpl<char> &path) {
+  std::optional<std::pair<SymbolRefAttr, SymbolRefAttr>> found;
+  (void)walkTypePairs(
+      dst, src,
+      [&](FIRRTLType dstLeaf, FIRRTLType srcLeaf, StringRef at, bool) {
+        auto dstBase = type_cast<FIRRTLBaseType>(dstLeaf);
+        auto srcBase = type_cast<FIRRTLBaseType>(srcLeaf);
+        if (!dstBase.isGround() || !srcBase.isGround() ||
+            isColorAtMost(srcBase.getColor(), dstBase.getColor()))
+          return success();
+        found = std::make_pair(srcBase.getColor(), dstBase.getColor());
+        path.append(at.begin(), at.end());
+        return failure();
+      });
+  return found;
+}
+
+/// Print a color into a diagnostic, or "uncolored" for the null color.
+static InFlightDiagnostic &printColor(InFlightDiagnostic &diag,
+                                      SymbolRefAttr color) {
+  if (color)
+    return diag << "colored " << color;
+  return diag << "uncolored";
+}
+
+/// Check the gain-only law on a register's operands.  They are operands of a
+/// declaration, not connects, so the connect checker never sees them.
+///
+/// The clock and the reset signal gate the existence of the whole register: a
+/// register clocked by a value that exists only when layer C is enabled exists
+/// only then too, so every leaf of the register must be at least as colored as
+/// either of them.  This is a requirement on the declared type rather than a
+/// join that a pass may apply, because the register's readers already have
+/// colors of their own; moving the register under a layer they are not under
+/// would leave them reading hardware that a disabled build deletes.
+///
+/// The reset value is data that flows into the register, so it is checked
+/// leaf by leaf the way a connect is: each leaf may gain color, never lose it.
+static LogicalResult verifyRegisterColors(Operation *op, FIRRTLBaseType regType,
+                                          Value clock, Value resetSignal = {},
+                                          Value resetValue = {}) {
+  // A color belongs to the leaf type, not to the name an alias gives it.
+  auto anonRegType = regType.getAnonymousType();
+  auto region = getRegionColor(op);
+
+  auto checkGate = [&](Value gate, StringRef verb,
+                       StringRef noun) -> LogicalResult {
+    if (!gate)
+      return success();
+    auto gateType = type_cast<FIRRTLBaseType>(gate.getType());
+    if (!gateType.containsColor())
+      return success();
+    auto color = gateType.getAnonymousType().getColor();
+    if (!color || isColorAtMost(color, region) ||
+        isColorAtMost(color, getFloorColor(anonRegType)))
+      return success();
+
+    SmallString<32> path;
+    auto leaf = findLeafBelowColor(anonRegType, color, path);
+    auto diag = op->emitOpError()
+                << "is " << verb << " by a value colored " << color << ", but ";
+    if (leaf && !path.empty())
+      diag << "field '" << StringRef(path) << "' of ";
+    diag << "the register is ";
+    printColor(diag, leaf.value_or(SymbolRefAttr()));
+    diag << ": a register must be declared at least as colored as its " << noun;
+    return diag;
+  };
+
+  if (failed(checkGate(clock, "clocked", "clock")) ||
+      failed(checkGate(resetSignal, "reset", "reset")))
+    return failure();
+
+  if (!resetValue)
+    return success();
+  auto resetType = type_cast<FIRRTLBaseType>(resetValue.getType());
+  if (!resetType.containsColor() || preservesColors(resetType, regType))
+    return success();
+  if (auto ceil = getCeilColor(resetType); ceil && isColorAtMost(*ceil, region))
+    return success();
+
+  SmallString<32> path;
+  auto lost =
+      findLeafLosingColor(anonRegType, resetType.getAnonymousType(), path);
+  auto diag = op->emitOpError() << "reset value loses layer color: ";
+  if (!lost)
+    return diag << "the reset value is more colored than the register";
+  if (path.empty())
+    diag << "the ";
+  else
+    diag << "field '" << StringRef(path) << "' of the ";
+  diag << "reset value is ";
+  printColor(diag, lost->first);
+  diag << " but the register is ";
+  return printColor(diag, lost->second);
+}
+
 LogicalResult RegOp::verify() {
-  return verifyInitialAttr(*this, getResult().getType(), getInitialAttr());
+  if (failed(verifyInitialAttr(*this, getResult().getType(), getInitialAttr())))
+    return failure();
+  return verifyRegisterColors(*this, getResult().getType(), getClockVal());
 }
 
 LogicalResult RegResetOp::verify() {
@@ -3874,7 +4175,10 @@ LogicalResult RegResetOp::verify() {
     return emitError("type mismatch between register ")
            << regType << " and reset value " << resetType;
 
-  return verifyInitialAttr(*this, regType, getInitialAttr());
+  if (failed(verifyInitialAttr(*this, regType, getInitialAttr())))
+    return failure();
+  return verifyRegisterColors(*this, regType, getClockVal(), getResetSignal(),
+                              reset);
 }
 
 std::optional<size_t> RegResetOp::getTargetResultIndex() { return 0; }
@@ -4393,6 +4697,162 @@ static LogicalResult checkSingleConnect(FConnectLike connect) {
   return success();
 }
 
+/// Return the join of the layer colors of the conditions of the `when` ops
+/// enclosing `op`, or nullopt when two of them are incomparable.  A connect
+/// under a colored condition only happens where that condition exists, so the
+/// condition's color is part of the color of what the connect drives.
+static std::optional<SymbolRefAttr> getContextColor(Operation *op,
+                                                    Block *stop) {
+  SymbolRefAttr color;
+  auto *block = op->getBlock();
+  while (block && block != stop) {
+    auto *parentOp = block->getParentOp();
+    if (!parentOp || isa<FModuleOp>(parentOp))
+      break;
+    std::optional<SymbolRefAttr> parentColor = SymbolRefAttr();
+    if (auto whenOp = dyn_cast<WhenOp>(parentOp))
+      parentColor = getColor(whenOp.getCondition().getType());
+    else if (auto matchOp = dyn_cast<MatchOp>(parentOp))
+      parentColor =
+          getCeilColor(type_cast<FIRRTLType>(matchOp.getInput().getType()));
+    else if (auto layerBlock = dyn_cast<LayerBlockOp>(parentOp))
+      parentColor = layerBlock.getLayerName();
+    auto joined = parentColor ? joinColors(color, *parentColor) : std::nullopt;
+    if (!joined)
+      return std::nullopt;
+    color = *joined;
+    block = parentOp->getBlock();
+  }
+  return color;
+}
+
+/// Check the gain-only law on a connect: data may gain layer colors, never
+/// lose them.  A destination colored C accepts a source that is uncolored or
+/// colored with C or an ancestor of C.  A sibling color is rejected because
+/// the layer hierarchy is a tree and sibling colors have no join.
+static LogicalResult checkConnectColors(FConnectLike connect) {
+  auto destType = type_dyn_cast<FIRRTLBaseType>(connect.getDest().getType());
+  auto srcType = type_dyn_cast<FIRRTLBaseType>(connect.getSrc().getType());
+  if (!destType || !srcType)
+    return success();
+
+  auto context = getContextColor(connect);
+  if (!context)
+    return connect.emitOpError()
+           << "is under 'when' conditions and layerblocks whose layer "
+              "colors are incomparable, so the connect has no color";
+
+  if (!destType.containsColor() && !srcType.containsColor() && !*context)
+    return success();
+
+  auto emitLoss = [&](SymbolRefAttr srcLeaf, SymbolRefAttr destLeaf,
+                      StringRef path) {
+    auto diag = connect.emitOpError() << "connection loses layer color: ";
+    if (!path.empty())
+      diag << "field '" << path << "' of the ";
+    diag << "source is ";
+    if (srcLeaf)
+      diag << "colored " << srcLeaf;
+    else
+      diag << "uncolored";
+    diag << " but the destination is ";
+    if (destLeaf)
+      diag << "colored " << destLeaf;
+    else
+      diag << "uncolored";
+    return diag;
+  };
+
+  // A side declared inside a layerblock is at least as colored as the layer.
+  // A subaccess selects an element of its vector, so the declaration is the
+  // vector's.  Which element is written depends on the index, so the index
+  // may not be more colored than the elements it selects among; the type of
+  // the subaccess itself is no guide, because it joins the index's color in.
+  //
+  // A condition colors a connect only when it lies between the connect and
+  // the declaration it drives.  A wire declared under a colored `when` and
+  // driven there is driven unconditionally as far as it can tell, and it can
+  // only be read under that `when`.
+  struct Side {
+    SymbolRefAttr region;
+    SymbolRefAttr context;
+  };
+  LogicalResult sideResult = success();
+  auto sideOf = [&](Value value, bool isSink) -> Side {
+    // Each subaccess on the way to the declaration, with the field written
+    // within the element it selects.
+    SmallVector<std::pair<SubaccessOp, unsigned>, 2> accesses;
+    auto ref = getFieldRefFromValue(value);
+    auto root = ref.getValue();
+    while (auto subaccess = root.getDefiningOp<SubaccessOp>()) {
+      accesses.push_back({subaccess, ref.getFieldID()});
+      ref = getFieldRefFromValue(subaccess.getInput());
+      root = ref.getValue();
+    }
+    auto *decl = root.getDefiningOp();
+    auto region = decl ? getRegionColor(decl) : SymbolRefAttr();
+    if (!isSink)
+      return {region, {}};
+    // The conditions around both the declaration and the connect were found
+    // comparable above, so the ones between them are too.
+    auto between = getContextColor(connect, root.getParentBlock());
+    // The declared type of what is written: the declaration's type followed
+    // down through the fields and elements selected.
+    SymbolRefAttr element;
+    if (!accesses.empty()) {
+      Type written = root.getType();
+      written =
+          hw::FieldIdImpl::getSubTypeByFieldID(written, ref.getFieldID()).first;
+      for (auto [subaccess, fieldID] : llvm::reverse(accesses)) {
+        written = type_cast<FVectorType>(written).getElementType();
+        written = hw::FieldIdImpl::getSubTypeByFieldID(written, fieldID).first;
+      }
+      element = getFloorColor(type_cast<FIRRTLType>(written));
+    }
+    for (auto [subaccess, fieldID] : accesses) {
+      auto index = getColor(subaccess.getIndex().getType());
+      if (isColorAtMost(index, element) || isColorAtMost(index, region))
+        continue;
+      auto diag = connect.emitOpError()
+                  << "destination is selected by an index colored " << index
+                  << ", but the vector's elements are ";
+      printColor(diag, element);
+      sideResult = failure();
+      break;
+    }
+    return {region, between.value_or(SymbolRefAttr())};
+  };
+  // A source with flipped fields is written through those fields.
+  auto dest = sideOf(connect.getDest(), /*isSink=*/true);
+  auto src = sideOf(connect.getSrc(), /*isSink=*/!srcType.isPassive());
+  if (failed(sideResult))
+    return failure();
+
+  // Walk the two types in parallel.  A flipped field flows from destination to
+  // source, so the walk swaps sides on a flip exactly as type equivalence
+  // does; without the swap the check is inverted on every ready-valid bundle.
+  return walkTypePairs(
+      destType, srcType,
+      [&](FIRRTLType destLeaf, FIRRTLType srcLeaf, StringRef path,
+          bool flipped) -> LogicalResult {
+        auto dType = type_cast<FIRRTLBaseType>(flipped ? srcLeaf : destLeaf);
+        auto sType = type_cast<FIRRTLBaseType>(flipped ? destLeaf : srcLeaf);
+        const auto &d = flipped ? src : dest;
+        // The source color joined with the context color is what actually
+        // reaches the destination.
+        auto source = joinColors(sType.getColor(), d.context);
+        if (!source)
+          return connect.emitOpError()
+                 << "source color " << sType.getColor()
+                 << " is incomparable with the enclosing condition color "
+                 << d.context;
+        if (isColorAtMost(*source, dType.getColor()) ||
+            isColorAtMost(*source, d.region))
+          return success();
+        return emitLoss(*source, dType.getColor(), path);
+      });
+}
+
 LogicalResult ConnectOp::verify() {
   auto dstType = getDest().getType();
   auto srcType = getSrc().getType();
@@ -4425,6 +4885,9 @@ LogicalResult ConnectOp::verify() {
   if (failed(checkConnectConditionality(*this)))
     return failure();
 
+  if (failed(checkConnectColors(*this)))
+    return failure();
+
   return success();
 }
 
@@ -4448,6 +4911,9 @@ LogicalResult MatchingConnectOp::verify() {
     return failure();
 
   if (failed(checkConnectConditionality(*this)))
+    return failure();
+
+  if (failed(checkConnectColors(*this)))
     return failure();
 
   return success();
@@ -5235,7 +5701,12 @@ ParseResult IsTagOp::parse(OpAsmParser &parser, OperationState &result) {
   properties.setFieldIndex(
       IntegerAttr::get(IntegerType::get(context, 32), *fieldIndex));
 
-  result.addTypes(UIntType::get(context, 1, /*isConst=*/false));
+  auto color = getCeilColor(enumType);
+  if (!color)
+    return parser.emitError(parser.getNameLoc(),
+                            "enum has variants with sibling layer colors, "
+                            "which have no join");
+  result.addTypes(UIntType::get(context, 1, /*isConst=*/false, *color));
 
   return success();
 }
@@ -5245,8 +5716,15 @@ FIRRTLType IsTagOp::inferReturnType(ValueRange operands, DictionaryAttr attrs,
                                     mlir::RegionRange regions,
                                     std::optional<Location> loc) {
   Adaptor adaptor(operands, attrs, properties, regions);
+  // The tag is not a leaf, so it has no color of its own.  Reading it
+  // collapses the enum to one leaf, which exists wherever any variant does.
+  auto color =
+      getCeilColor(type_cast<FIRRTLType>(adaptor.getInput().getType()));
+  if (!color)
+    return emitInferRetTypeError(
+        loc, "enum has variants with sibling layer colors, which have no join");
   return UIntType::get(attrs.getContext(), 1,
-                       isConst(adaptor.getInput().getType()));
+                       isConst(adaptor.getInput().getType()), *color);
 }
 
 template <typename OpTy>
@@ -5532,7 +6010,12 @@ FIRRTLType SubaccessOp::inferReturnType(Type inType, Type indexType,
 FIRRTLType TagExtractOp::inferReturnType(FIRRTLType input,
                                          std::optional<Location> loc) {
   auto inType = type_cast<FEnumType>(input);
-  return UIntType::get(inType.getContext(), inType.getTagWidth());
+  auto color = getCeilColor(inType);
+  if (!color)
+    return emitInferRetTypeError(
+        loc, "enum has variants with sibling layer colors, which have no join");
+  return UIntType::get(inType.getContext(), inType.getTagWidth(), false,
+                       *color);
 }
 
 ParseResult MultibitMuxOp::parse(OpAsmParser &parser, OperationState &result) {
@@ -5698,6 +6181,131 @@ LogicalResult impl::verifySameOperandsIntTypeKind(Operation *op) {
   return success(isSameIntTypeKind(op->getOperand(0).getType(),
                                    op->getOperand(1).getType(), lhsWidth,
                                    rhsWidth, isConstResult, op->getLoc()));
+}
+
+/// Join the leaf colors of `source` into the corresponding leaves of `type`.
+/// The shapes must agree; where they do not, `type` is left alone, because
+/// there is no correspondence to join along.  `incomparable` is set when two
+/// corresponding leaf colors are siblings.
+// NOLINTBEGIN(misc-no-recursion)
+static FIRRTLType mergeLeafColors(FIRRTLType type, FIRRTLType source,
+                                  bool &incomparable) {
+  if (auto bundle = type_dyn_cast<BundleType>(type)) {
+    auto sourceBundle = type_dyn_cast<BundleType>(source);
+    if (!sourceBundle ||
+        sourceBundle.getNumElements() != bundle.getNumElements())
+      return type;
+    SmallVector<BundleType::BundleElement, 4> elements;
+    elements.reserve(bundle.getNumElements());
+    for (auto [element, sourceElement] : llvm::zip(bundle, sourceBundle)) {
+      auto merged =
+          mergeLeafColors(element.type, sourceElement.type, incomparable);
+      elements.push_back({element.name, element.isFlip,
+                          type_cast<BundleType::ElementType>(merged)});
+    }
+    return BundleType::get(type.getContext(), elements, bundle.isConst());
+  }
+
+  if (auto vector = type_dyn_cast<FVectorType>(type)) {
+    auto sourceVector = type_dyn_cast<FVectorType>(source);
+    if (!sourceVector ||
+        sourceVector.getNumElements() != vector.getNumElements())
+      return type;
+    auto merged = mergeLeafColors(vector.getElementType(),
+                                  sourceVector.getElementType(), incomparable);
+    return FVectorType::get(type_cast<FIRRTLBaseType>(merged),
+                            vector.getNumElements(), vector.isConst());
+  }
+
+  if (auto enumType = type_dyn_cast<FEnumType>(type)) {
+    auto sourceEnum = type_dyn_cast<FEnumType>(source);
+    if (!sourceEnum || sourceEnum.getNumElements() != enumType.getNumElements())
+      return type;
+    SmallVector<FEnumType::EnumElement, 4> elements;
+    elements.reserve(enumType.getNumElements());
+    for (auto [element, sourceElement] : llvm::zip(enumType, sourceEnum)) {
+      auto merged =
+          mergeLeafColors(element.type, sourceElement.type, incomparable);
+      elements.push_back(
+          {element.name, element.value, type_cast<FIRRTLBaseType>(merged)});
+    }
+    return FEnumType::get(type.getContext(), elements, enumType.isConst());
+  }
+
+  auto base = type_dyn_cast<FIRRTLBaseType>(type);
+  if (!base || !base.isGround())
+    return type;
+  auto sourceColor = getColor(source);
+  if (!sourceColor)
+    return type;
+  auto joined = joinColors(base.getColor(), sourceColor);
+  if (!joined) {
+    incomparable = true;
+    return type;
+  }
+  return base.getColorType(*joined);
+}
+// NOLINTEND(misc-no-recursion)
+
+FIRRTLType impl::joinOperandColors(FIRRTLType type, ValueRange operands,
+                                   std::optional<Location> loc) {
+  auto result = type;
+  SymbolRefAttr color;
+  bool incomparable = false;
+
+  for (auto operand : operands) {
+    auto operandType = type_dyn_cast<FIRRTLType>(operand.getType());
+    if (!operandType || !operandType.containsColor())
+      continue;
+
+    // A leaf operand contributes one color to the whole result.
+    auto base = type_dyn_cast<FIRRTLBaseType>(operandType);
+    if (base && base.isGround()) {
+      auto joined = joinColors(color, base.getColor());
+      if (!joined) {
+        if (loc)
+          mlir::emitError(*loc)
+              << "cannot combine values colored " << color << " and "
+              << base.getColor()
+              << ": the layer hierarchy is a tree, so these colors have no "
+                 "join";
+        return {};
+      }
+      color = *joined;
+      continue;
+    }
+
+    // An aggregate operand contributes leafwise, and only where its shape
+    // matches the result's.  Where it does not match, the op has already
+    // written the colors it means: a subfield result carries the color of the
+    // element it selected, and nothing of its siblings.
+    result = mergeLeafColors(result, operandType, incomparable);
+    if (incomparable) {
+      if (loc)
+        mlir::emitError(*loc)
+            << "operand and result have leaves with sibling layer colors, "
+               "which have no join";
+      return {};
+    }
+  }
+
+  if (!color)
+    return result;
+
+  if (containsLeaflessEnum(result)) {
+    if (loc)
+      mlir::emitError(*loc)
+          << "result would be colored " << color
+          << ", but it has an enum with no leaf to carry a layer color";
+    return {};
+  }
+
+  auto colored = withColor(result, color);
+  if (!colored && loc)
+    mlir::emitError(*loc) << "result color " << color
+                          << " is incomparable with the color of a leaf of the "
+                             "result type";
+  return colored;
 }
 
 FIRRTLType impl::inferAddSubResult(FIRRTLType lhs, FIRRTLType rhs,
@@ -5912,7 +6520,15 @@ FIRRTLType AsSIntPrimOp::inferReturnType(FIRRTLType input,
   int32_t width = base.getBitWidthOrSentinel();
   if (width == -2)
     return emitInferRetTypeError(loc, "operand must be a scalar type");
-  return SIntType::get(input.getContext(), width, base.isConst());
+  // This collapses a whole type into one leaf, so the result must exist
+  // wherever any leaf of the input does: its color is the join of the input's
+  // leaf colors, not the meet.
+  auto color = getCeilColor(input);
+  if (!color)
+    return emitInferRetTypeError(
+        loc, "operand has leaves with sibling layer colors, which have no "
+             "join");
+  return SIntType::get(input.getContext(), width, base.isConst(), *color);
 }
 
 FIRRTLType AsUIntPrimOp::inferReturnType(FIRRTLType input,
@@ -5923,7 +6539,15 @@ FIRRTLType AsUIntPrimOp::inferReturnType(FIRRTLType input,
   int32_t width = base.getBitWidthOrSentinel();
   if (width == -2)
     return emitInferRetTypeError(loc, "operand must be a scalar type");
-  return UIntType::get(input.getContext(), width, base.isConst());
+  // This collapses a whole type into one leaf, so the result must exist
+  // wherever any leaf of the input does: its color is the join of the input's
+  // leaf colors, not the meet.
+  auto color = getCeilColor(input);
+  if (!color)
+    return emitInferRetTypeError(
+        loc, "operand has leaves with sibling layer colors, which have no "
+             "join");
+  return UIntType::get(input.getContext(), width, base.isConst(), *color);
 }
 
 FIRRTLType AsAsyncResetPrimOp::inferReturnType(FIRRTLType input,
@@ -6357,6 +6981,55 @@ void VerbatimWireOp::getAsmResultNames(
 }
 
 //===----------------------------------------------------------------------===//
+// Layer colors of spelled result types
+//===----------------------------------------------------------------------===//
+
+/// Check an op that spells its own result type instead of inferring it.  Type
+/// inference is where an expression's result picks up the join of its
+/// operands' colors, so an op that skips it could hand back an uncolored value
+/// computed from colored data.  Its result exists only where every operand
+/// does, so every leaf of every result must be at least as colored as every
+/// leaf of every operand.
+static LogicalResult verifySpelledResultColors(Operation *op) {
+  SymbolRefAttr operandColor;
+  for (auto operand : op->getOperands()) {
+    auto type = type_dyn_cast<FIRRTLType>(operand.getType());
+    if (!type || !type.containsColor())
+      continue;
+    auto ceil = getCeilColor(type);
+    std::optional<SymbolRefAttr> joined;
+    if (ceil)
+      joined = joinColors(operandColor, *ceil);
+    if (!joined)
+      return op->emitOpError()
+             << "has operands with sibling layer colors, which have no join "
+                "for the result to carry";
+    operandColor = *joined;
+  }
+  if (!operandColor || isColorAtMost(operandColor, getRegionColor(op)))
+    return success();
+
+  for (auto result : op->getResults()) {
+    auto type = type_dyn_cast<FIRRTLBaseType>(result.getType());
+    if (!type)
+      continue;
+    auto anonType = type.getAnonymousType();
+    if (isColorAtMost(operandColor, getFloorColor(anonType)))
+      continue;
+    SmallString<32> path;
+    auto leaf = findLeafBelowColor(anonType, operandColor, path);
+    auto diag = op->emitOpError()
+                << "result loses layer color: an operand is colored "
+                << operandColor << " but ";
+    if (leaf && !path.empty())
+      diag << "field '" << StringRef(path) << "' of ";
+    diag << "the result is ";
+    return printColor(diag, leaf.value_or(SymbolRefAttr()));
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // DPICallIntrinsicOp
 //===----------------------------------------------------------------------===//
 
@@ -6396,8 +7069,10 @@ LogicalResult DPICallIntrinsicOp::verify() {
   auto checkType = [this](Type type) {
     return isTypeAllowedForDPI(*this, type);
   };
-  return success(llvm::all_of(this->getResultTypes(), checkType) &&
-                 llvm::all_of(this->getOperandTypes(), checkType));
+  if (!llvm::all_of(this->getResultTypes(), checkType) ||
+      !llvm::all_of(this->getOperandTypes(), checkType))
+    return failure();
+  return verifySpelledResultColors(*this);
 }
 
 SmallVector<std::pair<circt::FieldRef, circt::FieldRef>>
@@ -6425,6 +7100,46 @@ DPICallIntrinsicOp::computeDataFlow() {
           });
   }
   return deps;
+}
+
+//===----------------------------------------------------------------------===//
+// Other ops that spell their result type
+//===----------------------------------------------------------------------===//
+
+LogicalResult GenericIntrinsicOp::verify() {
+  return verifySpelledResultColors(*this);
+}
+
+LogicalResult ClockGateIntrinsicOp::verify() {
+  return verifySpelledResultColors(*this);
+}
+
+LogicalResult ClockInverterIntrinsicOp::verify() {
+  return verifySpelledResultColors(*this);
+}
+
+LogicalResult ClockDividerIntrinsicOp::verify() {
+  return verifySpelledResultColors(*this);
+}
+
+LogicalResult IsXIntrinsicOp::verify() {
+  return verifySpelledResultColors(*this);
+}
+
+LogicalResult HasBeenResetIntrinsicOp::verify() {
+  return verifySpelledResultColors(*this);
+}
+
+LogicalResult VerbatimExprOp::verify() {
+  return verifySpelledResultColors(*this);
+}
+
+LogicalResult VerbatimWireOp::verify() {
+  return verifySpelledResultColors(*this);
+}
+
+LogicalResult UninferredResetCastOp::verify() {
+  return verifySpelledResultColors(*this);
 }
 
 //===----------------------------------------------------------------------===//
@@ -6480,7 +7195,7 @@ LogicalResult BitCastOp::verify() {
         return emitError("cannot cast non-'const' input type ")
                << getOperand().getType() << " to 'const' result type "
                << getType();
-      return success();
+      return verifySpelledResultColors(*this);
     }
     return emitError("the bitwidth of input (")
            << *inTypeBits << ") and result (" << *resTypeBits
@@ -7247,6 +7962,22 @@ LogicalResult LayerBlockOp::verify() {
             diag.attachNote(op->getLoc()) << "operand is used here";
             return WalkResult::interrupt();
           }
+        }
+
+        // A color inside the layer block is a conjunction with the layer, and
+        // the layer hierarchy is a tree: the two must lie on one path.
+        for (auto result : op->getResults()) {
+          auto type = type_dyn_cast<FIRRTLType>(result.getType());
+          if (!type || !type.containsColor())
+            continue;
+          auto ceil = getCeilColor(type);
+          if (ceil && joinColors(*ceil, layerName))
+            continue;
+          auto diag = emitOpError()
+                      << "contains hardware whose layer color has no join "
+                         "with the layer block's layer";
+          diag.attachNote(op->getLoc()) << "hardware is defined here";
+          return WalkResult::interrupt();
         }
 
         // Ensure that the layer block does not drive any sinks outside.

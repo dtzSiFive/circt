@@ -1377,6 +1377,96 @@ std::optional<SymbolRefAttr> firrtl::getCeilColor(FIRRTLType type) {
 }
 
 // NOLINTBEGIN(misc-no-recursion)
+static LogicalResult walkTypePairs(
+    FIRRTLType a, FIRRTLType b, SmallString<32> &path, bool flipped,
+    function_ref<LogicalResult(FIRRTLType, FIRRTLType, StringRef, bool)> fn) {
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(a))
+    return walkTypePairs(alias.getInnerType(), b, path, flipped, fn);
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(b))
+    return walkTypePairs(a, alias.getInnerType(), path, flipped, fn);
+
+  auto walkField = [&](FIRRTLType aField, FIRRTLType bField, StringRef name,
+                       bool flip) {
+    auto size = path.size();
+    if (!path.empty())
+      path.push_back('.');
+    path.append(name);
+    auto result = walkTypePairs(aField, bField, path, flipped ^ flip, fn);
+    path.resize(size);
+    return result;
+  };
+
+  auto aBundle = type_dyn_cast<BundleType>(a);
+  auto bBundle = type_dyn_cast<BundleType>(b);
+  if (aBundle && bBundle &&
+      aBundle.getNumElements() == bBundle.getNumElements()) {
+    for (auto [aElt, bElt] : llvm::zip(aBundle, bBundle))
+      if (failed(walkField(aElt.type, bElt.type, aElt.name.getValue(),
+                           aElt.isFlip)))
+        return failure();
+    return success();
+  }
+
+  auto aVector = type_dyn_cast<FVectorType>(a);
+  auto bVector = type_dyn_cast<FVectorType>(b);
+  if (aVector && bVector &&
+      aVector.getNumElements() == bVector.getNumElements())
+    return walkTypePairs(aVector.getElementType(), bVector.getElementType(),
+                         path, flipped, fn);
+
+  auto aEnum = type_dyn_cast<FEnumType>(a);
+  auto bEnum = type_dyn_cast<FEnumType>(b);
+  if (aEnum && bEnum && aEnum.getNumElements() == bEnum.getNumElements() &&
+      !isLeaflessEnum(aEnum)) {
+    for (auto [aElt, bElt] : llvm::zip(aEnum, bEnum))
+      if (failed(walkField(aElt.type, bElt.type, aElt.name.getValue(),
+                           /*flip=*/false)))
+        return failure();
+    return success();
+  }
+
+  return fn(a, b, path, flipped);
+}
+// NOLINTEND(misc-no-recursion)
+
+LogicalResult firrtl::walkTypePairs(
+    FIRRTLType a, FIRRTLType b,
+    function_ref<LogicalResult(FIRRTLType, FIRRTLType, StringRef, bool)> fn) {
+  SmallString<32> path;
+  return ::walkTypePairs(a, b, path, /*flipped=*/false, fn);
+}
+
+/// Compare colors leaf by leaf wherever the two shapes correspond.
+static bool preservesColorsImpl(FIRRTLType oldType, FIRRTLType newType) {
+  auto result = walkTypePairs(
+      oldType, newType,
+      [](FIRRTLType oldLeaf, FIRRTLType newLeaf, StringRef, bool) {
+        auto oldBase = type_dyn_cast<FIRRTLBaseType>(oldLeaf);
+        auto newBase = type_dyn_cast<FIRRTLBaseType>(newLeaf);
+        if (oldBase && newBase && oldBase.isGround() && newBase.isGround())
+          return success(isColorAtMost(oldBase.getColor(), newBase.getColor()));
+        // The shapes do not correspond, so there is no leaf pairing to check.
+        // Every leaf of the new type must then be at least as colored as
+        // every leaf of the old one, which is the meet of the new leaves
+        // dominating the join of the old ones.
+        auto ceil = getCeilColor(oldLeaf);
+        return success(ceil && isColorAtMost(*ceil, getFloorColor(newLeaf)));
+      });
+  return succeeded(result);
+}
+
+bool firrtl::preservesColors(Type oldType, Type newType) {
+  auto oldFIRRTLType = dyn_cast<FIRRTLType>(oldType);
+  // Only a color can be lost, so an uncolored value is always preserved.
+  if (!oldFIRRTLType || !oldFIRRTLType.containsColor())
+    return true;
+  auto newFIRRTLType = dyn_cast<FIRRTLType>(newType);
+  if (!newFIRRTLType)
+    return false;
+  return preservesColorsImpl(oldFIRRTLType, newFIRRTLType);
+}
+
+// NOLINTBEGIN(misc-no-recursion)
 bool firrtl::hasZeroBitWidth(FIRRTLType type) {
   return FIRRTLTypeSwitch<FIRRTLType, bool>(type)
       .Case<BundleType>([&](auto bundle) {
