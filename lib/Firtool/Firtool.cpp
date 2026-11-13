@@ -151,6 +151,20 @@ LogicalResult firtool::populateCHIRRTLToLowFIRRTL(mlir::PassManager &pm,
   // deleting a colored field from a bundle is a different operation: the bundle
   // changes shape, every subfield past it shifts, and signatures change.
   // Running LowerColors first means SpecializeLayers never sees a colored type.
+  //
+  // EXPERIMENTAL: an enabled layer exists in every build, so its colors can
+  // be specialized away before colored hardware is lowered: a colored port of
+  // an enabled color is then an ordinary port.  Disabled layers wait for
+  // SpecializeLayers below, after LowerColors has put their hardware in
+  // layer blocks.
+  pm.nest<firrtl::CircuitOp>().addPass(
+      firrtl::createSpecializeLayers({/*enableOnly=*/true}));
+
+  // EXPERIMENTAL: realize colored ports with probes and sockets first, so
+  // that LowerColors sees colored hardware only inside module bodies.
+  pm.nest<firrtl::CircuitOp>().addPass(firrtl::createLowerColoredPorts());
+  pm.nest<firrtl::CircuitOp>().nest<firrtl::FModuleOp>().addPass(
+      firrtl::createCheckSocketCoverage());
   pm.nest<firrtl::CircuitOp>().nest<firrtl::FModuleOp>().addPass(
       firrtl::createLowerColors());
 

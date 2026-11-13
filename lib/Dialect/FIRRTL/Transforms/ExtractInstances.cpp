@@ -570,6 +570,20 @@ void ExtractInstancesPass::extractInstances() {
       extractedInstances.push_back({inst, info});
       continue;
     }
+
+    // Moving an instance up punches a port of the opposite direction for
+    // each of its ports.  A colored input is lowered to a socket port, which
+    // only points out of its module -- the capability goes up while the
+    // value it obliges comes down -- so the flipped port would be an input
+    // socket, which does not exist.  Refuse rather than build one.
+    if (llvm::any_of(inst.getResultTypes(),
+                     [](Type type) { return type_isa<SocketType>(type); })) {
+      inst.emitError(
+          "cannot extract an instance whose module has a colored input");
+      anyFailures = true;
+      continue;
+    }
+
     LLVM_DEBUG({
       llvm::dbgs() << "\nMoving ";
       if (!prefix.empty())
