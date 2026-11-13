@@ -956,6 +956,61 @@ def ProbesToSignals : Pass<"firrtl-probes-to-signals", "firrtl::CircuitOp"> {
   }];
 }
 
+def CheckSocketCoverage : Pass<"firrtl-check-socket-coverage",
+    "firrtl::FModuleOp"> {
+  let summary = "Check that every socket capability is consumed exactly once";
+  let description = [{
+    Enforces the socket contract's exactly-once coverage law: every socket
+    capability held by a module (the cap result of a `firrtl.socket`
+    declaration, or a socket-typed instance result) must be consumed exactly
+    once, either by a single `firrtl.drive` (the obligation is discharged
+    here) or by a single `firrtl.socket.delegate` to an output socket port (the
+    obligation is exported and becomes the parent's). An output socket port
+    must in turn be delegated-to from inside, or the obligation chain has a
+    hole.
+
+    Sockets are made only by LowerColoredPorts, so this checks what that
+    pass made: a failure is a compiler bug, not an error in the program.
+
+    The judgment is deliberately module-local: exactly-once holds globally
+    by induction over the instance hierarchy, so no global fixpoint or
+    cross-module analysis is built. A public module's exported socket port
+    is the documented port-ABI trust class: whether the integrator drives
+    it is not statically checkable from here, and no diagnostic is issued.
+
+    Zero consumers is an initialization error (sockets have no default);
+    two or more violate affinity (a capability may be moved, never
+    duplicated).
+
+    A socket-typed wire is a delegation hop: it must receive exactly one
+    routed-in capability (a `socket.delegate` targeting it) before it is itself
+    treated as a held obligation subject to the same exactly-once law.
+
+    Counting alone cannot see a delegation cycle: wire-to-wire delegates in
+    a loop give every member exactly one arrival and one consumption while
+    no capability was ever minted. Well-foundedness is therefore its own
+    clause: every wire's arrival chain must terminate at a minting site, a
+    socket declaration's cap result or a socket-typed instance result.
+
+    Color needs no clause of its own here. It rides the capability as part
+    of the socket type, so a delegation chain carries it unchanged and
+    `SameTypeOperands` rejects any re-coloring along the way; where the
+    obligation may be discharged is `firrtl.drive`'s verifier. What this
+    pass adds is the color of an unmet obligation, in a note: an undriven
+    colored socket wants its drive inside a matching layer block.
+  }];
+  let statistics = [
+    Statistic<"numSockets", "num-sockets",
+      "Number of socket declarations">,
+    Statistic<"numDrives", "num-drives",
+      "Number of drive statements">,
+    Statistic<"numExports", "num-exports",
+      "Number of socket capability exports">,
+    Statistic<"numWireHops", "num-wire-hops",
+      "Number of socket-typed wire delegation hops">
+  ];
+}
+
 def CheckRecursiveInstantiation : Pass<"firrtl-check-recursive-instantiation",
     "firrtl::CircuitOp"> {
   let summary = "Check for illegal recursive instantiation";
