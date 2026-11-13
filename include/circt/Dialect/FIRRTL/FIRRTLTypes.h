@@ -87,6 +87,8 @@ struct RecursiveTypeProperties {
   bool hasUninferredWidth : 1;
   /// Whether the type has any uninferred reset.
   bool hasUninferredReset : 1;
+  /// Whether the type is or contains a layer-colored type.
+  bool containsColor : 1;
 };
 
 // This is a common base class for all FIRRTL types.
@@ -131,6 +133,11 @@ public:
     return getRecursiveTypeProperties().hasUninferredReset;
   }
 
+  /// Return true if this type is or contains a layer-colored type.
+  bool containsColor() const {
+    return getRecursiveTypeProperties().containsColor;
+  }
+
   //===--------------------------------------------------------------------===//
   // Type classifications
   //===--------------------------------------------------------------------===//
@@ -141,6 +148,10 @@ public:
   /// Returns true if this is a 'const' type that can only hold compile-time
   /// constant values
   bool isConst() const;
+
+  /// The layer color of this type, or null when the type is uncolored.  Only
+  /// leaf base types carry a color; an aggregate has none of its own.
+  mlir::SymbolRefAttr getColor() const;
 
 protected:
   using Type::Type;
@@ -173,6 +184,19 @@ public:
 
   /// Return this type with a 'const' modifiers dropped
   FIRRTLBaseType getAllConstDroppedType();
+
+  /// The layer color of this type, or null when the type is uncolored.  A
+  /// color is stored only on leaf base types; an aggregate has no color of its
+  /// own and this returns null for one.
+  mlir::SymbolRefAttr getColor() const;
+
+  /// Return this leaf type with its layer color set to `color`.  Only a leaf
+  /// carries a color, so this asserts on an aggregate; use `withColor` to
+  /// color a whole type.
+  FIRRTLBaseType getColorType(mlir::SymbolRefAttr color) const;
+
+  /// Return this type with every leaf's layer color dropped.
+  FIRRTLBaseType getAllColorDroppedType() const;
 
   /// Return this type with all ground types replaced with UInt<1>.  This is
   /// used for `mem` operations.
@@ -212,6 +236,77 @@ bool isConst(Type type);
 /// Returns true if the type is or contains a 'const' type whose value is
 /// guaranteed to be unchanging at circuit execution time
 bool containsConst(Type type);
+
+//===----------------------------------------------------------------------===//
+// Layer colors
+//===----------------------------------------------------------------------===//
+//
+// A color is the build condition under which a value exists: a null color
+// means "exists in every build", and a color naming layer A.B means "exists
+// only when layer A.B is enabled".  Enabling a nested layer requires enabling
+// its ancestors, so colors are ordered by the prefix order on the layer tree
+// with the null color adjoined as the least element.  `c1 <= c2` reads "c2 is
+// at least as colored as c1", i.e. c2 exists in no more builds than c1.
+//
+// The order is a meet-semilattice, not a lattice: two colors have a join only
+// when one is a prefix of the other.  Sibling layers have no join, so
+// combining values of sibling colors is a type error rather than a missing
+// feature.
+//
+// The color lives on LEAF types only.  An aggregate has no color of its own:
+// colouring an aggregate maps over its leaves.  There is therefore no node
+// color that can drift out of sync with the leaves, no accessor that has to
+// re-qualify an element as it is read out, and no "outer color" argument that
+// every recursive walk has to thread and can silently forget.  A leaf's color
+// is self-contained, which is also what lets LowerTypes preserve it without
+// knowing about colors at all.
+
+/// The layer color of a type, or null when the type is uncolored.
+mlir::SymbolRefAttr getColor(Type type);
+
+/// Returns true if the type is or contains a layer-colored type.
+bool containsColor(Type type);
+
+/// Return true if `sub` is a prefix of `sup` in the layer tree, i.e.
+/// `sub <= sup`.  A null color is a prefix of every color.
+bool isColorAtMost(mlir::SymbolRefAttr sub, mlir::SymbolRefAttr sup);
+
+/// Return the join of two colors, or nullopt when they are incomparable.  The
+/// layer hierarchy is a tree, so incomparable colors have no join.
+std::optional<mlir::SymbolRefAttr> joinColors(mlir::SymbolRefAttr lhs,
+                                              mlir::SymbolRefAttr rhs);
+
+/// Return the meet of two colors: the longest common prefix, which is the
+/// deepest layer both colors exist under.  Always defined.
+mlir::SymbolRefAttr meetColors(mlir::SymbolRefAttr lhs,
+                               mlir::SymbolRefAttr rhs);
+
+/// Return `type` with `color` joined into the color of every leaf.  This is
+/// the only way to colour an aggregate: there is no aggregate color to set.
+/// Returns a null type when `color` is incomparable with some leaf's color.
+/// Types that cannot carry a color, such as probes and properties, are
+/// returned unchanged.
+FIRRTLType withColor(FIRRTLType type, mlir::SymbolRefAttr color);
+FIRRTLBaseType withColor(FIRRTLBaseType type, mlir::SymbolRefAttr color);
+
+/// The floor color of a type: the meet of the colors of its leaves, i.e. the
+/// deepest color the whole value is known to exist under.  Null when any leaf
+/// is uncolored, and null for an aggregate with no leaves.  This is a derived
+/// query, computed on demand; nothing stores it.
+mlir::SymbolRefAttr getFloorColor(FIRRTLType type);
+
+/// The ceiling color of a type: the join of the colors of its leaves, i.e. the
+/// shallowest color that contains every leaf.  Returns nullopt when two leaf
+/// colors are incomparable, since the layer hierarchy is a tree.
+std::optional<mlir::SymbolRefAttr> getCeilColor(FIRRTLType type);
+
+/// Return true if `type` is an enum with more than one variant and no leaf.
+/// Such an enum has a tag, and no leaf for the tag's color to ride on, so it
+/// cannot be colored.
+bool isLeaflessEnum(FIRRTLType type);
+
+/// Return true if `type` is or contains a leafless enum.
+bool containsLeaflessEnum(FIRRTLType type);
 
 /// Return true if the type has zero bit width.
 bool hasZeroBitWidth(FIRRTLType type);
@@ -311,7 +406,8 @@ public:
   /// Return an SIntType or UIntType with the specified signedness, width, and
   /// constness.
   static IntType get(MLIRContext *context, bool isSigned,
-                     int32_t widthOrSentinel = -1, bool isConst = false);
+                     int32_t widthOrSentinel = -1, bool isConst = false,
+                     mlir::SymbolRefAttr color = {});
 
   bool isSigned() { return mlir::isa<SIntType>(*this); }
   bool isUnsigned() { return mlir::isa<UIntType>(*this); }
@@ -321,6 +417,9 @@ public:
 
   /// Return a 'const' or non-'const' version of this type.
   IntType getConstType(bool isConst) const;
+
+  /// Return this type with its layer color set to `color`.
+  IntType getColorType(mlir::SymbolRefAttr color) const;
 
   static bool classof(Type type) { return mlir::isa<SIntType, UIntType>(type); }
 };

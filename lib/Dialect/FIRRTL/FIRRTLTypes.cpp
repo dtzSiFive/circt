@@ -43,6 +43,22 @@ using mlir::TypeStorageAllocator;
 /// This only prints a subset of all types in the dialect. Use `printNestedType`
 /// instead, which will call this function in turn, as appropriate.
 static LogicalResult customTypePrinter(Type type, AsmPrinter &os) {
+  // A color needs a symbol reference, and a whole type mnemonic is lexed as a
+  // single bare identifier, so a color cannot be a dotted prefix the way
+  // `const.` is.  Spell it as a wrapper instead, matching how a probe already
+  // spells "this type, under this layer".  This is syntax only: the inner type
+  // is the same leaf with its color cleared, so `colored<uint<8>, @A>` is a
+  // UIntType and every `type_isa<UIntType>` in the compiler keeps working.
+  // An alias prints its own name around the colored leaf.
+  if (auto base = type_dyn_cast_or_null<FIRRTLBaseType>(type);
+      base && !type_isa<BaseTypeAliasType>(base))
+    if (auto color = base.getColor()) {
+      os << "colored<";
+      printNestedType(base.getColorType({}), os);
+      os << ", " << color << '>';
+      return success();
+    }
+
   if (isConst(type))
     os << "const.";
 
@@ -111,10 +127,12 @@ static LogicalResult customTypePrinter(Type type, AsmPrinter &os) {
               }
               previous = value;
 
-              // Print the data type.
+              // Print the data type.  An uncolored zero-width payload is the
+              // default and is elided; a colored one must be printed to
+              // keep its color.
               bool skipType = false;
               if (auto type = dyn_cast<UIntType>(element.type))
-                if (type.getWidth() == 0)
+                if (type.getWidth() == 0 && !type.getColor())
                   skipType = true;
               if (!skipType) {
                 os << ": ";
@@ -242,6 +260,31 @@ static OptionalParseResult customTypeParser(AsmParser &parser, StringRef name,
   }
 
   auto *context = parser.getContext();
+
+  if (name == "colored") {
+    if (isConst)
+      return parser.emitError(parser.getNameLoc(),
+                              "'const' must be written on the colored type"),
+             failure();
+    FIRRTLBaseType type;
+    SymbolRefAttr color;
+    if (parser.parseLess() || parseNestedBaseType(type, parser) ||
+        parser.parseComma() || parser.parseAttribute(color) ||
+        parser.parseGreater())
+      return failure();
+    // Accepted on an aggregate as a convenience; it colors the leaves.  The
+    // printer never produces that form, because there is no aggregate color to
+    // print.
+    auto colored = withColor(type, color);
+    if (!colored)
+      return parser.emitError(parser.getNameLoc(),
+                              "layer color is incomparable with the color of a "
+                              "leaf of this type"),
+             failure();
+    result = colored;
+    return success();
+  }
+
   if (name == "clock")
     return result = ClockType::get(context, isConst), success();
   if (name == "reset")
@@ -732,21 +775,28 @@ enum {
 struct circt::firrtl::detail::FIRRTLBaseTypeStorage : mlir::TypeStorage {
   // Use `char` instead of `bool` since llvm already provides a
   // DenseMapInfo<char> specialization
-  using KeyTy = char;
+  using KeyTy = std::tuple<char, SymbolRefAttr>;
 
-  FIRRTLBaseTypeStorage(bool isConst) : isConst(static_cast<char>(isConst)) {}
+  FIRRTLBaseTypeStorage(bool isConst, SymbolRefAttr color = {})
+      : isConst(static_cast<char>(isConst)), color(color) {}
 
-  bool operator==(const KeyTy &key) const { return key == isConst; }
+  bool operator==(const KeyTy &key) const { return key == getAsKey(); }
 
-  KeyTy getAsKey() const { return isConst; }
+  KeyTy getAsKey() const { return KeyTy(isConst, color); }
 
   static FIRRTLBaseTypeStorage *construct(TypeStorageAllocator &allocator,
                                           KeyTy key) {
     return new (allocator.allocate<FIRRTLBaseTypeStorage>())
-        FIRRTLBaseTypeStorage(key);
+        FIRRTLBaseTypeStorage(static_cast<bool>(std::get<0>(key)),
+                              std::get<1>(key));
   }
 
   char isConst;
+
+  /// The layer color.  Only a leaf type ever sets this; the aggregate storages
+  /// derive from this class and leave it null, which is what makes
+  /// `getColor()` on an aggregate return null with no special case.
+  SymbolRefAttr color;
 };
 
 /// Return true if this is a 'ground' type, aka a non-aggregate type.
@@ -776,6 +826,19 @@ bool FIRRTLType::isConst() const {
 
 bool FIRRTLBaseType::isConst() const { return getImpl()->isConst; }
 
+SymbolRefAttr FIRRTLType::getColor() const {
+  return TypeSwitch<FIRRTLType, SymbolRefAttr>(*this)
+      .Case<FIRRTLBaseType>([](auto type) { return type.getColor(); })
+      .Default(SymbolRefAttr());
+}
+
+SymbolRefAttr FIRRTLBaseType::getColor() const {
+  // An alias names a type; the color belongs to the leaf it names.
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(*this))
+    return alias.getInnerType().getColor();
+  return getImpl()->color;
+}
+
 RecursiveTypeProperties FIRRTLType::getRecursiveTypeProperties() const {
   return TypeSwitch<FIRRTLType, RecursiveTypeProperties>(*this)
       .Case<ClockType, ResetType, AsyncResetType>([](FIRRTLBaseType type) {
@@ -785,32 +848,39 @@ RecursiveTypeProperties FIRRTLType::getRecursiveTypeProperties() const {
                                        type.isConst(),
                                        false,
                                        false,
-                                       firrtl::type_isa<ResetType>(type)};
+                                       firrtl::type_isa<ResetType>(type),
+                                       static_cast<bool>(type.getColor())};
       })
       .Case<SIntType, UIntType>([](auto type) {
         return RecursiveTypeProperties{
-            true, false, false, type.isConst(), false, !type.hasWidth(), false};
+            true,  false,
+            false, type.isConst(),
+            false, !type.hasWidth(),
+            false, static_cast<bool>(type.getColor())};
       })
       .Case<AnalogType>([](auto type) {
         return RecursiveTypeProperties{
-            true, false, true, type.isConst(), false, !type.hasWidth(), false};
+            true,  false,
+            true,  type.isConst(),
+            false, !type.hasWidth(),
+            false, static_cast<bool>(type.getColor())};
       })
       .Case<BundleType, FVectorType, FEnumType, OpenBundleType, OpenVectorType,
             RefType, BaseTypeAliasType>(
           [](auto type) { return type.getRecursiveTypeProperties(); })
       .Case<PropertyType>([](auto type) {
         return RecursiveTypeProperties{true,  false, false, false,
-                                       false, false, false};
+                                       false, false, false, false};
       })
       .Case<LHSType>(
           [](auto type) { return type.getType().getRecursiveTypeProperties(); })
       .Case<FStringType>([](auto type) {
         return RecursiveTypeProperties{true,  false, false, false,
-                                       false, false, false};
+                                       false, false, false, false};
       })
       .Case<DomainType>([](auto type) {
         return RecursiveTypeProperties{true,  false, false, false,
-                                       false, false, false};
+                                       false, false, false, false};
       })
       .Default([](Type) {
         llvm_unreachable("unknown FIRRTL type");
@@ -856,6 +926,31 @@ FIRRTLBaseType FIRRTLBaseType::getConstType(bool isConst) const {
       });
 }
 
+static FIRRTLType
+withColorMapped(FIRRTLType type,
+                llvm::function_ref<SymbolRefAttr(SymbolRefAttr)> map,
+                bool mapNulls, bool *failed);
+
+FIRRTLBaseType FIRRTLBaseType::getColorType(SymbolRefAttr color) const {
+  return TypeSwitch<FIRRTLBaseType, FIRRTLBaseType>(*this)
+      .Case<ClockType, ResetType, AsyncResetType, AnalogType, SIntType,
+            UIntType>(
+          [&](auto type) -> FIRRTLBaseType { return type.getColorType(color); })
+      .Case<BaseTypeAliasType>(
+          [&](auto type) -> FIRRTLBaseType { return type.getColorType(color); })
+      .Default([](Type) -> FIRRTLBaseType {
+        llvm_unreachable("only a leaf type carries a color; use withColor");
+        return FIRRTLBaseType();
+      });
+}
+
+FIRRTLBaseType FIRRTLBaseType::getAllColorDroppedType() const {
+  if (!containsColor())
+    return *this;
+  return type_cast<FIRRTLBaseType>(withColorMapped(
+      *this, [](SymbolRefAttr) { return SymbolRefAttr(); }, true, nullptr));
+}
+
 /// Return this type with a 'const' modifiers dropped
 FIRRTLBaseType FIRRTLBaseType::getAllConstDroppedType() {
   return TypeSwitch<FIRRTLBaseType, FIRRTLBaseType>(*this)
@@ -875,7 +970,8 @@ FIRRTLBaseType FIRRTLBaseType::getMaskType() {
   return TypeSwitch<FIRRTLBaseType, FIRRTLBaseType>(*this)
       .Case<ClockType, ResetType, AsyncResetType, SIntType, UIntType,
             AnalogType, FEnumType>([&](Type) {
-        return UIntType::get(this->getContext(), 1, this->isConst());
+        return UIntType::get(this->getContext(), 1, this->isConst(),
+                             this->getColor());
       })
       .Case<BundleType>([&](BundleType bundleType) {
         SmallVector<BundleType::BundleElement, 4> newElements;
@@ -905,8 +1001,9 @@ FIRRTLBaseType FIRRTLBaseType::getMaskType() {
 FIRRTLBaseType FIRRTLBaseType::getWidthlessType() {
   return TypeSwitch<FIRRTLBaseType, FIRRTLBaseType>(*this)
       .Case<ClockType, ResetType, AsyncResetType>([](auto a) { return a; })
-      .Case<UIntType, SIntType, AnalogType>(
-          [&](auto a) { return a.get(this->getContext(), -1, a.isConst()); })
+      .Case<UIntType, SIntType, AnalogType>([&](auto a) {
+        return a.get(this->getContext(), -1, a.isConst(), a.getColor());
+      })
       .Case<BundleType>([&](auto a) {
         SmallVector<BundleType::BundleElement, 4> newElements;
         newElements.reserve(a.getElements().size());
@@ -984,6 +1081,299 @@ bool firrtl::containsConst(Type type) {
       .Case<FIRRTLBaseType, OpenBundleType, OpenVectorType>(
           [](auto base) { return base.containsConst(); })
       .Default(false);
+}
+
+//===----------------------------------------------------------------------===//
+// Layer colors
+//===----------------------------------------------------------------------===//
+
+SymbolRefAttr firrtl::getColor(Type type) {
+  auto firrtlType = type_dyn_cast<FIRRTLType>(type);
+  if (!firrtlType)
+    return {};
+  return firrtlType.getColor();
+}
+
+bool firrtl::containsColor(Type type) {
+  auto firrtlType = type_dyn_cast<FIRRTLType>(type);
+  if (!firrtlType)
+    return false;
+  return firrtlType.containsColor();
+}
+
+bool firrtl::isColorAtMost(SymbolRefAttr sub, SymbolRefAttr sup) {
+  // The null color exists in every build, so it is below everything.
+  if (!sub)
+    return true;
+  if (!sup)
+    return false;
+  if (sub.getRootReference() != sup.getRootReference())
+    return false;
+  auto subRefs = sub.getNestedReferences();
+  auto supRefs = sup.getNestedReferences();
+  if (subRefs.size() > supRefs.size())
+    return false;
+  return subRefs == supRefs.take_front(subRefs.size());
+}
+
+std::optional<SymbolRefAttr> firrtl::joinColors(SymbolRefAttr lhs,
+                                                SymbolRefAttr rhs) {
+  if (isColorAtMost(lhs, rhs))
+    return rhs;
+  if (isColorAtMost(rhs, lhs))
+    return lhs;
+  // The layer hierarchy is a tree: incomparable colors have no join.
+  return std::nullopt;
+}
+
+SymbolRefAttr firrtl::meetColors(SymbolRefAttr lhs, SymbolRefAttr rhs) {
+  if (!lhs || !rhs)
+    return {};
+  if (lhs.getRootReference() != rhs.getRootReference())
+    return {};
+  auto lhsRefs = lhs.getNestedReferences();
+  auto rhsRefs = rhs.getNestedReferences();
+  size_t common = 0;
+  while (common < lhsRefs.size() && common < rhsRefs.size() &&
+         lhsRefs[common] == rhsRefs[common])
+    ++common;
+  return SymbolRefAttr::get(lhs.getRootReference(), lhsRefs.take_front(common));
+}
+
+/// Rebuild `type` with every leaf color replaced by `map(leafColor)`.  A null
+/// result from `map` means the leaf becomes uncolored; `mapNulls` says whether
+/// `map` is also called on already-uncolored leaves.  Returns a null type when
+/// `map` fails, which it signals by returning a color that the caller treats
+/// as an error; callers that can fail check for a null type.
+// NOLINTBEGIN(misc-no-recursion)
+static FIRRTLType
+withColorMapped(FIRRTLType type,
+                llvm::function_ref<SymbolRefAttr(SymbolRefAttr)> map,
+                bool mapNulls, bool *failed) {
+  auto fail = [&]() -> FIRRTLType {
+    if (failed)
+      *failed = true;
+    return {};
+  };
+  if (auto bundle = type_dyn_cast<BundleType>(type)) {
+    SmallVector<BundleType::BundleElement, 4> elements;
+    elements.reserve(bundle.getNumElements());
+    for (auto element : bundle) {
+      auto mapped = withColorMapped(element.type, map, mapNulls, failed);
+      if (!mapped)
+        return fail();
+      elements.push_back({element.name, element.isFlip,
+                          type_cast<BundleType::ElementType>(mapped)});
+    }
+    return BundleType::get(type.getContext(), elements, bundle.isConst());
+  }
+  if (auto bundle = type_dyn_cast<OpenBundleType>(type)) {
+    SmallVector<OpenBundleType::BundleElement, 4> elements;
+    elements.reserve(bundle.getNumElements());
+    for (auto element : bundle) {
+      auto mapped = withColorMapped(element.type, map, mapNulls, failed);
+      if (!mapped)
+        return fail();
+      elements.push_back({element.name, element.isFlip, mapped});
+    }
+    return OpenBundleType::get(type.getContext(), elements, bundle.isConst());
+  }
+  if (auto vector = type_dyn_cast<FVectorType>(type)) {
+    auto mapped =
+        withColorMapped(vector.getElementType(), map, mapNulls, failed);
+    if (!mapped)
+      return fail();
+    return FVectorType::get(type_cast<FIRRTLBaseType>(mapped),
+                            vector.getNumElements(), vector.isConst());
+  }
+  if (auto vector = type_dyn_cast<OpenVectorType>(type)) {
+    auto mapped =
+        withColorMapped(vector.getElementType(), map, mapNulls, failed);
+    if (!mapped)
+      return fail();
+    return OpenVectorType::get(mapped, vector.getNumElements(),
+                               vector.isConst());
+  }
+  if (auto enumType = type_dyn_cast<FEnumType>(type)) {
+    SmallVector<FEnumType::EnumElement, 4> elements;
+    elements.reserve(enumType.getNumElements());
+    for (auto element : enumType) {
+      auto mapped = withColorMapped(element.type, map, mapNulls, failed);
+      if (!mapped)
+        return fail();
+      elements.push_back(
+          {element.name, element.value, type_cast<FIRRTLBaseType>(mapped)});
+    }
+    return FEnumType::get(type.getContext(), elements, enumType.isConst());
+  }
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(type)) {
+    auto mapped = withColorMapped(alias.getInnerType(), map, mapNulls, failed);
+    if (!mapped)
+      return fail();
+    return alias.getModifiedType(type_cast<FIRRTLBaseType>(mapped));
+  }
+  auto base = type_dyn_cast<FIRRTLBaseType>(type);
+  // A probe names its own layer and a property is not hardware, so neither
+  // carries a color.
+  if (!base)
+    return type;
+  if (!mapNulls && !base.getColor())
+    return type;
+  return base.getColorType(map(base.getColor()));
+}
+// NOLINTEND(misc-no-recursion)
+
+FIRRTLType firrtl::withColor(FIRRTLType type, SymbolRefAttr color) {
+  if (!color)
+    return type;
+  // The tag of an enum rides on its variants' leaves.  With no leaf there is
+  // nowhere to put the color.
+  if (containsLeaflessEnum(type))
+    return {};
+  bool failed = false;
+  auto result = withColorMapped(
+      type,
+      [&](SymbolRefAttr leaf) -> SymbolRefAttr {
+        auto joined = joinColors(leaf, color);
+        if (!joined) {
+          failed = true;
+          return {};
+        }
+        return *joined;
+      },
+      /*mapNulls=*/true, &failed);
+  if (failed)
+    return {};
+  return result;
+}
+
+FIRRTLBaseType firrtl::withColor(FIRRTLBaseType type, SymbolRefAttr color) {
+  auto result = withColor(FIRRTLType(type), color);
+  if (!result)
+    return {};
+  return type_cast<FIRRTLBaseType>(result);
+}
+
+/// Visit every leaf of `type` in order.
+// NOLINTBEGIN(misc-no-recursion)
+static void walkLeafColors(FIRRTLType type,
+                           llvm::function_ref<void(SymbolRefAttr)> visit) {
+  if (auto bundle = type_dyn_cast<BundleType>(type)) {
+    for (auto element : bundle)
+      walkLeafColors(element.type, visit);
+    return;
+  }
+  if (auto bundle = type_dyn_cast<OpenBundleType>(type)) {
+    for (auto element : bundle)
+      walkLeafColors(element.type, visit);
+    return;
+  }
+  if (auto vector = type_dyn_cast<FVectorType>(type)) {
+    // A vector is homogeneous, so one visit describes every element, but an
+    // empty vector has no leaves at all.
+    if (vector.getNumElements() != 0)
+      walkLeafColors(vector.getElementType(), visit);
+    return;
+  }
+  if (auto vector = type_dyn_cast<OpenVectorType>(type)) {
+    if (vector.getNumElements() != 0)
+      walkLeafColors(vector.getElementType(), visit);
+    return;
+  }
+  if (auto enumType = type_dyn_cast<FEnumType>(type)) {
+    // An enum with a tag and no leaf is hardware with nowhere to carry a
+    // color: one leaf, always uncolored.
+    if (isLeaflessEnum(enumType))
+      return visit({});
+    for (auto element : enumType)
+      walkLeafColors(element.type, visit);
+    return;
+  }
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(type))
+    return walkLeafColors(alias.getInnerType(), visit);
+  auto base = type_dyn_cast<FIRRTLBaseType>(type);
+  if (!base)
+    return;
+  visit(base.getColor());
+}
+// NOLINTEND(misc-no-recursion)
+
+// NOLINTBEGIN(misc-no-recursion)
+/// Whether `type` has a ground leaf, which is what a color is stored on.
+static bool hasGroundLeaf(FIRRTLType type) {
+  if (auto bundle = type_dyn_cast<BundleType>(type))
+    return llvm::any_of(
+        bundle, [](auto element) { return hasGroundLeaf(element.type); });
+  if (auto vector = type_dyn_cast<FVectorType>(type))
+    return vector.getNumElements() != 0 &&
+           hasGroundLeaf(vector.getElementType());
+  if (auto enumType = type_dyn_cast<FEnumType>(type))
+    return llvm::any_of(
+        enumType, [](auto element) { return hasGroundLeaf(element.type); });
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(type))
+    return hasGroundLeaf(alias.getInnerType());
+  auto base = type_dyn_cast<FIRRTLBaseType>(type);
+  return base && base.isGround();
+}
+// NOLINTEND(misc-no-recursion)
+
+bool firrtl::isLeaflessEnum(FIRRTLType type) {
+  auto enumType = type_dyn_cast<FEnumType>(type);
+  return enumType && enumType.getNumElements() >= 2 && !hasGroundLeaf(enumType);
+}
+
+// NOLINTBEGIN(misc-no-recursion)
+bool firrtl::containsLeaflessEnum(FIRRTLType type) {
+  if (auto bundle = type_dyn_cast<BundleType>(type))
+    return llvm::any_of(bundle, [](auto element) {
+      return containsLeaflessEnum(element.type);
+    });
+  if (auto vector = type_dyn_cast<FVectorType>(type))
+    return vector.getNumElements() != 0 &&
+           containsLeaflessEnum(vector.getElementType());
+  if (auto enumType = type_dyn_cast<FEnumType>(type))
+    return isLeaflessEnum(enumType) || llvm::any_of(enumType, [](auto element) {
+             return containsLeaflessEnum(element.type);
+           });
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(type))
+    return containsLeaflessEnum(alias.getInnerType());
+  return false;
+}
+// NOLINTEND(misc-no-recursion)
+
+SymbolRefAttr firrtl::getFloorColor(FIRRTLType type) {
+  bool first = true;
+  SymbolRefAttr floor;
+  walkLeafColors(type, [&](SymbolRefAttr leaf) {
+    if (first) {
+      floor = leaf;
+      first = false;
+      return;
+    }
+    floor = meetColors(floor, leaf);
+  });
+  // An aggregate with no leaves has no floor.
+  if (first)
+    return {};
+  return floor;
+}
+
+std::optional<SymbolRefAttr> firrtl::getCeilColor(FIRRTLType type) {
+  SymbolRefAttr ceil;
+  bool incomparable = false;
+  walkLeafColors(type, [&](SymbolRefAttr leaf) {
+    if (incomparable)
+      return;
+    auto joined = joinColors(ceil, leaf);
+    if (!joined) {
+      incomparable = true;
+      return;
+    }
+    ceil = *joined;
+  });
+  if (incomparable)
+    return std::nullopt;
+  return ceil;
 }
 
 // NOLINTBEGIN(misc-no-recursion)
@@ -1124,8 +1514,12 @@ bool firrtl::areTypesEquivalent(FIRRTLType destFType, FIRRTLType srcFType,
   if (!requireSameWidths || srcType.getBitWidthOrSentinel() == -1)
     destType = destType.getWidthlessType();
 
-  // Ground types can be connected if their constless types are the same
-  return destType.getConstType(false) == srcType.getConstType(false);
+  // Ground types can be connected if their constless, colorless types are the
+  // same.  Colors are deliberately not part of equivalence: gain-only is
+  // directional, so an uncolored source driving a colored sink is legal, and
+  // that is checked at the connect instead.
+  return destType.getConstType(false).getAllColorDroppedType() ==
+         srcType.getConstType(false).getAllColorDroppedType();
 }
 
 /// Returns whether the srcType can be const-casted to the destType.
@@ -1373,10 +1767,17 @@ bool firrtl::hasHardwareElements(FIRRTLType type) {
 /// Return a SIntType or UIntType with the specified signedness, width, and
 /// constness
 IntType IntType::get(MLIRContext *context, bool isSigned,
-                     int32_t widthOrSentinel, bool isConst) {
+                     int32_t widthOrSentinel, bool isConst,
+                     SymbolRefAttr color) {
   if (isSigned)
-    return SIntType::get(context, widthOrSentinel, isConst);
-  return UIntType::get(context, widthOrSentinel, isConst);
+    return SIntType::get(context, widthOrSentinel, isConst, color);
+  return UIntType::get(context, widthOrSentinel, isConst, color);
+}
+
+IntType IntType::getColorType(SymbolRefAttr color) const {
+  if (auto sIntType = type_dyn_cast<SIntType>(*this))
+    return sIntType.getColorType(color);
+  return type_cast<UIntType>(*this).getColorType(color);
 }
 
 int32_t IntType::getWidthOrSentinel() const {
@@ -1392,18 +1793,18 @@ int32_t IntType::getWidthOrSentinel() const {
 //===----------------------------------------------------------------------===//
 
 struct circt::firrtl::detail::WidthTypeStorage : detail::FIRRTLBaseTypeStorage {
-  WidthTypeStorage(int32_t width, bool isConst)
-      : FIRRTLBaseTypeStorage(isConst), width(width) {}
-  using KeyTy = std::tuple<int32_t, char>;
+  WidthTypeStorage(int32_t width, bool isConst, SymbolRefAttr color = {})
+      : FIRRTLBaseTypeStorage(isConst, color), width(width) {}
+  using KeyTy = std::tuple<int32_t, char, SymbolRefAttr>;
 
   bool operator==(const KeyTy &key) const { return key == getAsKey(); }
 
-  KeyTy getAsKey() const { return KeyTy(width, isConst); }
+  KeyTy getAsKey() const { return KeyTy(width, isConst, color); }
 
   static WidthTypeStorage *construct(TypeStorageAllocator &allocator,
                                      const KeyTy &key) {
     return new (allocator.allocate<WidthTypeStorage>())
-        WidthTypeStorage(std::get<0>(key), std::get<1>(key));
+        WidthTypeStorage(std::get<0>(key), std::get<1>(key), std::get<2>(key));
   }
 
   int32_t width;
@@ -1423,12 +1824,13 @@ IntType IntType::getConstType(bool isConst) const {
 SIntType SIntType::get(MLIRContext *context) { return get(context, -1, false); }
 
 SIntType SIntType::get(MLIRContext *context, std::optional<int32_t> width,
-                       bool isConst) {
-  return get(context, width ? *width : -1, isConst);
+                       bool isConst, SymbolRefAttr color) {
+  return get(context, width ? *width : -1, isConst, color);
 }
 
 LogicalResult SIntType::verify(function_ref<InFlightDiagnostic()> emitError,
-                               int32_t widthOrSentinel, bool isConst) {
+                               int32_t widthOrSentinel, bool isConst,
+                               SymbolRefAttr color) {
   if (widthOrSentinel < -1)
     return emitError() << "invalid width";
   return success();
@@ -1439,7 +1841,13 @@ int32_t SIntType::getWidthOrSentinel() const { return getImpl()->width; }
 SIntType SIntType::getConstType(bool isConst) const {
   if (isConst == this->isConst())
     return *this;
-  return get(getContext(), getWidthOrSentinel(), isConst);
+  return get(getContext(), getWidthOrSentinel(), isConst, getColor());
+}
+
+SIntType SIntType::getColorType(SymbolRefAttr color) const {
+  if (color == getColor())
+    return *this;
+  return get(getContext(), getWidthOrSentinel(), isConst(), color);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1449,12 +1857,13 @@ SIntType SIntType::getConstType(bool isConst) const {
 UIntType UIntType::get(MLIRContext *context) { return get(context, -1, false); }
 
 UIntType UIntType::get(MLIRContext *context, std::optional<int32_t> width,
-                       bool isConst) {
-  return get(context, width ? *width : -1, isConst);
+                       bool isConst, SymbolRefAttr color) {
+  return get(context, width ? *width : -1, isConst, color);
 }
 
 LogicalResult UIntType::verify(function_ref<InFlightDiagnostic()> emitError,
-                               int32_t widthOrSentinel, bool isConst) {
+                               int32_t widthOrSentinel, bool isConst,
+                               SymbolRefAttr color) {
   if (widthOrSentinel < -1)
     return emitError() << "invalid width";
   return success();
@@ -1465,7 +1874,13 @@ int32_t UIntType::getWidthOrSentinel() const { return getImpl()->width; }
 UIntType UIntType::getConstType(bool isConst) const {
   if (isConst == this->isConst())
     return *this;
-  return get(getContext(), getWidthOrSentinel(), isConst);
+  return get(getContext(), getWidthOrSentinel(), isConst, getColor());
+}
+
+UIntType UIntType::getColorType(SymbolRefAttr color) const {
+  if (color == getColor())
+    return *this;
+  return get(getContext(), getWidthOrSentinel(), isConst(), color);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1479,7 +1894,7 @@ struct circt::firrtl::detail::BundleTypeStorage
   BundleTypeStorage(ArrayRef<BundleType::BundleElement> elements, bool isConst)
       : detail::FIRRTLBaseTypeStorage(isConst),
         elements(elements.begin(), elements.end()),
-        props{true, false, false, isConst, false, false, false} {
+        props{true, false, false, isConst, false, false, false, false} {
     uint64_t fieldID = 0;
     fieldIDs.reserve(elements.size());
     for (auto &element : elements) {
@@ -1492,6 +1907,7 @@ struct circt::firrtl::detail::BundleTypeStorage
       props.containsTypeAlias |= eltInfo.containsTypeAlias;
       props.hasUninferredWidth |= eltInfo.hasUninferredWidth;
       props.hasUninferredReset |= eltInfo.hasUninferredReset;
+      props.containsColor |= eltInfo.containsColor;
       fieldID += 1;
       fieldIDs.push_back(fieldID);
       // Increment the field ID for the next field by the number of subfields.
@@ -1746,7 +2162,7 @@ struct circt::firrtl::detail::OpenBundleTypeStorage : mlir::TypeStorage {
   OpenBundleTypeStorage(ArrayRef<OpenBundleType::BundleElement> elements,
                         bool isConst)
       : elements(elements.begin(), elements.end()),
-        props{true, false, false, isConst, false, false, false},
+        props{true, false, false, isConst, false, false, false, false},
         isConst(static_cast<char>(isConst)) {
     uint64_t fieldID = 0;
     fieldIDs.reserve(elements.size());
@@ -1760,6 +2176,7 @@ struct circt::firrtl::detail::OpenBundleTypeStorage : mlir::TypeStorage {
       props.containsTypeAlias |= eltInfo.containsTypeAlias;
       props.hasUninferredWidth |= eltInfo.hasUninferredWidth;
       props.hasUninferredReset |= eltInfo.hasUninferredReset;
+      props.containsColor |= eltInfo.containsColor;
       fieldID += 1;
       fieldIDs.push_back(fieldID);
       // Increment the field ID for the next field by the number of subfields.
@@ -2007,6 +2424,10 @@ struct circt::firrtl::detail::FVectorTypeStorage
 
 FVectorType FVectorType::get(FIRRTLBaseType elementType, size_t numElements,
                              bool isConst) {
+  // An empty vector has no leaves, so there is nowhere for a color to be:
+  // it is uncolored whatever its element type says.
+  if (numElements == 0 && elementType.containsColor())
+    elementType = elementType.getAllColorDroppedType();
   return Base::get(elementType.getContext(), elementType, numElements, isConst);
 }
 
@@ -2255,13 +2676,14 @@ struct circt::firrtl::detail::FEnumTypeStorage : detail::FIRRTLBaseTypeStorage {
       : detail::FIRRTLBaseTypeStorage(isConst),
         elements(elements.begin(), elements.end()) {
     RecursiveTypeProperties props{true,  false, false, isConst,
-                                  false, false, false};
+                                  false, false, false, false};
     dataSize = 0;
     for (auto &element : elements) {
       auto type = element.type;
       auto eltInfo = type.getRecursiveTypeProperties();
       props.containsConst |= eltInfo.containsConst;
       props.containsTypeAlias |= eltInfo.containsTypeAlias;
+      props.containsColor |= eltInfo.containsColor;
 
       dataSize = std::max((size_t)type.getBitWidthOrSentinel(), dataSize);
     }
@@ -2558,6 +2980,10 @@ FIRRTLBaseType BaseTypeAliasType::getConstType(bool isConst) const {
   return getModifiedType(getInnerType().getConstType(isConst));
 }
 
+FIRRTLBaseType BaseTypeAliasType::getColorType(SymbolRefAttr color) const {
+  return getModifiedType(getInnerType().getColorType(color));
+}
+
 std::pair<Type, uint64_t>
 BaseTypeAliasType::getSubTypeByFieldID(uint64_t fieldID) const {
   return hw::FieldIdImpl::getSubTypeByFieldID(getInnerType(), fieldID);
@@ -2645,12 +3071,14 @@ AnalogType AnalogType::get(mlir::MLIRContext *context) {
 }
 
 AnalogType AnalogType::get(mlir::MLIRContext *context,
-                           std::optional<int32_t> width, bool isConst) {
-  return AnalogType::get(context, width ? *width : -1, isConst);
+                           std::optional<int32_t> width, bool isConst,
+                           SymbolRefAttr color) {
+  return AnalogType::get(context, width ? *width : -1, isConst, color);
 }
 
 LogicalResult AnalogType::verify(function_ref<InFlightDiagnostic()> emitError,
-                                 int32_t widthOrSentinel, bool isConst) {
+                                 int32_t widthOrSentinel, bool isConst,
+                                 SymbolRefAttr color) {
   if (widthOrSentinel < -1)
     return emitError() << "invalid width";
   return success();
@@ -2661,7 +3089,13 @@ int32_t AnalogType::getWidthOrSentinel() const { return getImpl()->width; }
 AnalogType AnalogType::getConstType(bool isConst) const {
   if (isConst == this->isConst())
     return *this;
-  return get(getContext(), getWidthOrSentinel(), isConst);
+  return get(getContext(), getWidthOrSentinel(), isConst, getColor());
+}
+
+AnalogType AnalogType::getColorType(SymbolRefAttr color) const {
+  if (color == getColor())
+    return *this;
+  return get(getContext(), getWidthOrSentinel(), isConst(), color);
 }
 
 //===----------------------------------------------------------------------===//
@@ -2671,7 +3105,13 @@ AnalogType AnalogType::getConstType(bool isConst) const {
 ClockType ClockType::getConstType(bool isConst) const {
   if (isConst == this->isConst())
     return *this;
-  return get(getContext(), isConst);
+  return get(getContext(), isConst, getColor());
+}
+
+ClockType ClockType::getColorType(SymbolRefAttr color) const {
+  if (color == getColor())
+    return *this;
+  return get(getContext(), isConst(), color);
 }
 
 //===----------------------------------------------------------------------===//
@@ -2681,7 +3121,13 @@ ClockType ClockType::getConstType(bool isConst) const {
 ResetType ResetType::getConstType(bool isConst) const {
   if (isConst == this->isConst())
     return *this;
-  return get(getContext(), isConst);
+  return get(getContext(), isConst, getColor());
+}
+
+ResetType ResetType::getColorType(SymbolRefAttr color) const {
+  if (color == getColor())
+    return *this;
+  return get(getContext(), isConst(), color);
 }
 
 //===----------------------------------------------------------------------===//
@@ -2691,7 +3137,13 @@ ResetType ResetType::getConstType(bool isConst) const {
 AsyncResetType AsyncResetType::getConstType(bool isConst) const {
   if (isConst == this->isConst())
     return *this;
-  return get(getContext(), isConst);
+  return get(getContext(), isConst, getColor());
+}
+
+AsyncResetType AsyncResetType::getColorType(SymbolRefAttr color) const {
+  if (color == getColor())
+    return *this;
+  return get(getContext(), isConst(), color);
 }
 
 //===----------------------------------------------------------------------===//

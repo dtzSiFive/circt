@@ -2135,13 +2135,16 @@ static FIRRTLBaseType resizeType(FIRRTLBaseType type, uint32_t newWidth) {
   auto *context = type.getContext();
   return FIRRTLTypeSwitch<FIRRTLBaseType, FIRRTLBaseType>(type)
       .Case<UIntType>([&](auto type) {
-        return UIntType::get(context, newWidth, type.isConst());
+        return UIntType::get(context, newWidth, type.isConst(),
+                             type.getColor());
       })
       .Case<SIntType>([&](auto type) {
-        return SIntType::get(context, newWidth, type.isConst());
+        return SIntType::get(context, newWidth, type.isConst(),
+                             type.getColor());
       })
       .Case<AnalogType>([&](auto type) {
-        return AnalogType::get(context, newWidth, type.isConst());
+        return AnalogType::get(context, newWidth, type.isConst(),
+                               type.getColor());
       })
       .Default([&](auto type) { return type; });
 }

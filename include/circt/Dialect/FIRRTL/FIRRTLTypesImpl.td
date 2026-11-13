@@ -40,10 +40,17 @@ def SIntImpl : FIRRTLImplType<"SInt",
                               [WidthQualifiedTypeTrait],
                               "::circt::firrtl::IntType"> {
   let summary = "A signed integer type, whose width may not be known.";
-  let parameters = (ins "int32_t":$widthOrSentinel, "bool":$isConst);
+  let parameters = (ins "int32_t":$widthOrSentinel, "bool":$isConst,
+                        OptionalParameter<"::mlir::SymbolRefAttr">:$color);
   let storageClass = "WidthTypeStorage";
+  let skipDefaultBuilders = true;
   let builders = [
-    TypeBuilder<(ins "std::optional<int32_t>":$width, CArg<"bool", "false">:$isConst)>,
+    TypeBuilder<(ins "int32_t":$widthOrSentinel, CArg<"bool", "false">:$isConst,
+                     CArg<"::mlir::SymbolRefAttr", "{}">:$color), [{
+      return $_get($_ctxt, widthOrSentinel, isConst, color);
+    }]>,
+    TypeBuilder<(ins "std::optional<int32_t>":$width, CArg<"bool", "false">:$isConst,
+                     CArg<"::mlir::SymbolRefAttr", "{}">:$color)>,
     TypeBuilder<(ins)>,
   ];
   let genVerifyDecl = true;
@@ -53,6 +60,9 @@ def SIntImpl : FIRRTLImplType<"SInt",
     using WidthQualifiedTypeTrait<SIntType>::hasWidth;
     int32_t getWidthOrSentinel() const;
     SIntType getConstType(bool isConst) const;
+
+    /// Return this type with its layer color set to `color`.
+    SIntType getColorType(::mlir::SymbolRefAttr color) const;
   }];
 }
 
@@ -60,10 +70,17 @@ def UIntImpl : FIRRTLImplType<"UInt",
                               [WidthQualifiedTypeTrait],
                               "::circt::firrtl::IntType"> {
   let summary = "An unsigned integer type, whose width may not be known.";
-  let parameters = (ins "int32_t":$widthOrSentinel, "bool":$isConst);
+  let parameters = (ins "int32_t":$widthOrSentinel, "bool":$isConst,
+                        OptionalParameter<"::mlir::SymbolRefAttr">:$color);
   let storageClass = "WidthTypeStorage";
+  let skipDefaultBuilders = true;
   let builders = [
-    TypeBuilder<(ins "std::optional<int32_t>":$width, CArg<"bool", "false">:$isConst)>,
+    TypeBuilder<(ins "int32_t":$widthOrSentinel, CArg<"bool", "false">:$isConst,
+                     CArg<"::mlir::SymbolRefAttr", "{}">:$color), [{
+      return $_get($_ctxt, widthOrSentinel, isConst, color);
+    }]>,
+    TypeBuilder<(ins "std::optional<int32_t>":$width, CArg<"bool", "false">:$isConst,
+                     CArg<"::mlir::SymbolRefAttr", "{}">:$color)>,
     TypeBuilder<(ins)>,
   ];
   let genVerifyDecl = true;
@@ -73,67 +90,98 @@ def UIntImpl : FIRRTLImplType<"UInt",
     using WidthQualifiedTypeTrait<UIntType>::hasWidth;
     int32_t getWidthOrSentinel() const;
     UIntType getConstType(bool isConst) const;
+
+    /// Return this type with its layer color set to `color`.
+    UIntType getColorType(::mlir::SymbolRefAttr color) const;
   }];
 }
 
 def ClockTypeImpl : FIRRTLImplType<"Clock"> {
   let summary = "Clock signal";
-  let parameters = (ins "bool":$isConst);
+  let parameters = (ins "bool":$isConst,
+                        OptionalParameter<"::mlir::SymbolRefAttr">:$color);
   let storageClass = "FIRRTLBaseTypeStorage";
   let typeName = "firrtl.clock";
+  let skipDefaultBuilders = true;
   let builders = [
-    TypeBuilder<(ins), [{
-      return $_get($_ctxt, false);
+    TypeBuilder<(ins CArg<"bool", "false">:$isConst,
+                     CArg<"::mlir::SymbolRefAttr", "{}">:$color), [{
+      return $_get($_ctxt, isConst, color);
     }]>
   ];
   let extraClassDeclaration = [{
     ClockType getConstType(bool isConst) const;
+
+    /// Return this type with its layer color set to `color`.
+    ClockType getColorType(::mlir::SymbolRefAttr color) const;
   }];
 }
 
 def ResetTypeImpl : FIRRTLImplType<"Reset"> {
   let summary = "Reset Signal";
-  let parameters = (ins "bool":$isConst);
+  let parameters = (ins "bool":$isConst,
+                        OptionalParameter<"::mlir::SymbolRefAttr">:$color);
   let storageClass = "FIRRTLBaseTypeStorage";
   let typeName = "firrtl.reset";
+  let skipDefaultBuilders = true;
   let builders = [
-    TypeBuilder<(ins), [{
-      return $_get($_ctxt, false);
+    TypeBuilder<(ins CArg<"bool", "false">:$isConst,
+                     CArg<"::mlir::SymbolRefAttr", "{}">:$color), [{
+      return $_get($_ctxt, isConst, color);
     }]>
   ];
   let extraClassDeclaration = [{
     ResetType getConstType(bool isConst) const;
+
+    /// Return this type with its layer color set to `color`.
+    ResetType getColorType(::mlir::SymbolRefAttr color) const;
   }];
 }
 
 def AsyncResetTypeImpl : FIRRTLImplType<"AsyncReset"> {
   let summary = "AsyncReset signal";
-  let parameters = (ins "bool":$isConst);
+  let parameters = (ins "bool":$isConst,
+                        OptionalParameter<"::mlir::SymbolRefAttr">:$color);
   let storageClass = "FIRRTLBaseTypeStorage";
   let typeName = "firrtl.asyncreset";
+  let skipDefaultBuilders = true;
   let builders = [
-    TypeBuilder<(ins), [{
-      return $_get($_ctxt, false);
+    TypeBuilder<(ins CArg<"bool", "false">:$isConst,
+                     CArg<"::mlir::SymbolRefAttr", "{}">:$color), [{
+      return $_get($_ctxt, isConst, color);
     }]>
   ];
   let extraClassDeclaration = [{
     AsyncResetType getConstType(bool isConst) const;
+
+    /// Return this type with its layer color set to `color`.
+    AsyncResetType getColorType(::mlir::SymbolRefAttr color) const;
   }];
 }
 
 def AnalogTypeImpl : FIRRTLImplType<"Analog",
   [WidthQualifiedTypeTrait]> {
   let summary = "Analog signal";
-  let parameters = (ins "int32_t":$widthOrSentinel, "bool":$isConst);
+  let parameters = (ins "int32_t":$widthOrSentinel, "bool":$isConst,
+                        OptionalParameter<"::mlir::SymbolRefAttr">:$color);
   let storageClass = "WidthTypeStorage";
   let typeName = "firrtl.analog";
+  let skipDefaultBuilders = true;
   let builders = [
-    TypeBuilder<(ins "std::optional<int32_t>":$width, CArg<"bool", "false">:$isConst)>,
+    TypeBuilder<(ins "int32_t":$widthOrSentinel, CArg<"bool", "false">:$isConst,
+                     CArg<"::mlir::SymbolRefAttr", "{}">:$color), [{
+      return $_get($_ctxt, widthOrSentinel, isConst, color);
+    }]>,
+    TypeBuilder<(ins "std::optional<int32_t>":$width, CArg<"bool", "false">:$isConst,
+                     CArg<"::mlir::SymbolRefAttr", "{}">:$color)>,
     TypeBuilder<(ins)>,
   ];
   let extraClassDeclaration = [{
     int32_t getWidthOrSentinel() const;
     AnalogType getConstType(bool isConst) const;
+
+    /// Return this type with its layer color set to `color`.
+    AnalogType getColorType(::mlir::SymbolRefAttr color) const;
   }];
   let genVerifyDecl = true;
 }
@@ -474,6 +522,7 @@ def BaseTypeAliasImpl : FIRRTLImplType<"BaseTypeAlias", [DeclareTypeInterfaceMet
       FIRRTLBaseType getPassiveType();
       FIRRTLBaseType getConstType(bool isConst) const;
       FIRRTLBaseType getAllConstDroppedType();
+      FIRRTLBaseType getColorType(::mlir::SymbolRefAttr color) const;
 
       /// Return the recursive properties of the type.
       RecursiveTypeProperties getRecursiveTypeProperties() const;
