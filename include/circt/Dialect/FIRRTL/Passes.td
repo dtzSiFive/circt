@@ -887,7 +887,18 @@ def SpecializeLayers : Pass<"firrtl-specialize-layers", "firrtl::CircuitOp"> {
     probe colored by that layer will be removed.  When a layer is enabled, all
     contents of the layer will be inlined in to the outer context, and probes
     colored by that layer will no longer be colored.
+
+    With `enable-only`, only enabled layers are specialized: disabled layers
+    and the `disable_layers` list are left for a later run, with the list
+    renamed as enabling renames the layers nested in an enabled one.  An
+    enabled color is in every build, so it can be removed before colored
+    hardware is lowered, while removing a disabled one needs that hardware in
+    layer blocks first.
   }];
+  let options = [
+    Option<"enableOnly", "enable-only", "bool", "false",
+      "Specialize only enabled layers, leaving disabled ones for a later run">
+  ];
 }
 
 def SpecializeOption : Pass<"firrtl-specialize-option", "firrtl::CircuitOp"> {

@@ -191,6 +191,8 @@ struct SpecializeLayers {
     auto it = specializations.find(layerRef);
     if (it != specializations.end())
       return it->getSecond();
+    if (untouched.contains(layerRef))
+      return std::nullopt;
     return defaultSpecialization;
   }
 
@@ -818,10 +820,13 @@ struct SpecializeLayers {
   /// The default specialization mode to be applied when a layer has not been
   /// explicitly enabled or disabled.
   std::optional<LayerSpecialization> defaultSpecialization;
+  /// Layers left for a later run, which the default does not apply to.
+  DenseSet<SymbolRefAttr> untouched;
 };
 
 struct SpecializeLayersPass
     : public circt::firrtl::impl::SpecializeLayersBase<SpecializeLayersPass> {
+  using SpecializeLayersBase::SpecializeLayersBase;
 
   void runOnOperation() override {
     auto circuit = getOperation();
@@ -848,8 +853,16 @@ struct SpecializeLayersPass
       }
     }
 
-    // Record all of the layers which are being disabled.
-    if (auto disabledLayers = circuit.getDisableLayersAttr()) {
+    // Record all of the layers which are being disabled.  A run that only
+    // enables leaves them, and the list, for a later run.
+    DenseSet<SymbolRefAttr> untouched;
+    auto disabledLayers = circuit.getDisableLayersAttr();
+    if (enableOnly && disabledLayers) {
+      for (auto disabledLayer : disabledLayers.getAsRange<SymbolRefAttr>())
+        untouched.insert(disabledLayer);
+      disabledLayers = {};
+    }
+    if (disabledLayers) {
       shouldSpecialize = true;
       circuit.removeDisableLayersAttr();
       for (auto disabledLayer : disabledLayers.getAsRange<SymbolRefAttr>()) {
@@ -874,10 +887,11 @@ struct SpecializeLayersPass
     }
 
     std::optional<LayerSpecialization> defaultSpecialization = std::nullopt;
-    if (auto specialization = circuit.getDefaultLayerSpecialization()) {
-      shouldSpecialize = true;
-      defaultSpecialization = *specialization;
-    }
+    if (auto specialization = circuit.getDefaultLayerSpecialization())
+      if (!enableOnly || *specialization == LayerSpecialization::Enable) {
+        shouldSpecialize = true;
+        defaultSpecialization = *specialization;
+      }
 
     // If we did not transform the circuit, return early.
     // TODO: if both arrays are empty we could preserve specific analyses, but
@@ -888,9 +902,21 @@ struct SpecializeLayersPass
     // Run specialization on our circuit.
     SpecializeLayers specializer(circuit, specializations,
                                  defaultSpecialization);
+    specializer.untouched = std::move(untouched);
     specializer();
     if (specializer.anyFailed)
       return signalPassFailure();
+
+    // Enabling a layer renames the layers nested in it, so the layers left
+    // for a later run are renamed with them.
+    if (auto left = circuit.getDisableLayersAttr()) {
+      SmallVector<Attribute> renamed;
+      for (auto layer : left.getAsRange<SymbolRefAttr>())
+        if (auto newLayer = specializer.specializeLayerRef(layer))
+          if (newLayer.getValue())
+            renamed.push_back(newLayer.getValue());
+      circuit.setDisableLayersAttr(ArrayAttr::get(&getContext(), renamed));
+    }
   }
 };
 } // end anonymous namespace
