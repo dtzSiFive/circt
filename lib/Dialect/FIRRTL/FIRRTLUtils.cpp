@@ -145,7 +145,12 @@ void circt::firrtl::emitConnect(ImplicitLocOpBuilder &builder, Value dst,
 
   if ((dstType.hasUninferredReset() || srcType.hasUninferredReset()) &&
       dstType != srcType) {
-    srcType = dstType.getConstType(srcType.isConst());
+    auto castType = dstType.getConstType(srcType.isConst());
+    // The cast is as colored as what it casts, not as its destination: the
+    // connect is where a color may be gained, and InferResets drops the cast.
+    if (castType.isGround())
+      castType = castType.getColorType(srcType.getColor());
+    srcType = castType;
     src = UninferredResetCastOp::create(builder, srcType, src);
   }
 
@@ -175,18 +180,23 @@ void circt::firrtl::emitConnect(ImplicitLocOpBuilder &builder, Value dst,
           << "RHS width " << srcWidth << " exceeds LHS width " << dstWidth
           << ", inserting implicit truncation";
 
+    // The truncation is as colored as what it truncates, not as its
+    // destination: the connect is where a color may be gained.
+    auto srcColor = srcType.getColor();
     // firrtl.tail always returns uint even for sint operands.
-    IntType tmpType =
-        type_cast<IntType>(dstType).getConstType(srcType.isConst());
+    IntType tmpType = type_cast<IntType>(dstType)
+                          .getConstType(srcType.isConst())
+                          .getColorType(srcColor);
     bool isSignedDest = tmpType.isSigned();
     if (isSignedDest)
-      tmpType =
-          UIntType::get(dstType.getContext(), dstWidth, srcType.isConst());
+      tmpType = UIntType::get(dstType.getContext(), dstWidth, srcType.isConst(),
+                              srcColor);
     src = TailPrimOp::create(builder, tmpType, src, srcWidth - dstWidth);
     // Insert the cast back to signed if needed.
     if (isSignedDest)
-      src = AsSIntPrimOp::create(builder,
-                                 dstType.getConstType(tmpType.isConst()), src);
+      src = AsSIntPrimOp::create(
+          builder,
+          dstType.getConstType(tmpType.isConst()).getColorType(srcColor), src);
   } else if (srcWidth < dstWidth) {
     // Need to extend arg.
     src = PadPrimOp::create(builder, src, dstWidth);

@@ -2111,6 +2111,16 @@ void Emitter::emitType(Type type, bool includeConst) {
       .Default([&](auto type) {
         llvm_unreachable("all types should be implemented");
       });
+
+  // A layer color is a postfix on the type it colors.  Every type prints the
+  // color it carries itself, including the redundant copies the inward push
+  // leaves on the elements of a colored aggregate, so that the result parses
+  // back to the same type.
+  if (auto color = getColor(type)) {
+    ps << " color " << PPExtString(color.getRootReference().getValue());
+    for (auto nested : color.getNestedReferences())
+      ps << "." << PPExtString(nested.getValue());
+  }
 }
 
 void Emitter::emitDomains(Attribute attr, ArrayRef<PortInfo> ports) {

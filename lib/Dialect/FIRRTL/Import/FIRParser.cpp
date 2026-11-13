@@ -1323,26 +1323,68 @@ ParseResult FIRParser::parseType(FIRRTLType &result, const Twine &message) {
   }
   }
 
-  // Handle postfix vector sizes.
-  while (consumeIf(FIRToken::l_square)) {
-    auto sizeLoc = getToken().getLoc();
-    int64_t size;
-    if (parseIntLit(size, "expected width") ||
-        parseToken(FIRToken::r_square, "expected ]"))
-      return failure();
-
-    if (size < 0)
-      return emitError(sizeLoc, "invalid size specifier"), failure();
-
-    auto baseType = type_dyn_cast<FIRRTLBaseType>(result);
-    if (baseType)
-      result = FVectorType::get(baseType, size);
-    else {
-      result = OpenVectorType::getChecked([&]() { return emitError(typeLoc); },
-                                          result, size);
-      if (!result)
+  // Handle postfix vector sizes and layer colors.  They interleave: a vector
+  // whose element is more colored than the vector itself is spelled
+  // `UInt<8> color A.B[4] color A`.
+  while (true) {
+    if (consumeIf(FIRToken::l_square)) {
+      auto sizeLoc = getToken().getLoc();
+      int64_t size;
+      if (parseIntLit(size, "expected width") ||
+          parseToken(FIRToken::r_square, "expected ]"))
         return failure();
+
+      if (size < 0)
+        return emitError(sizeLoc, "invalid size specifier"), failure();
+
+      auto baseType = type_dyn_cast<FIRRTLBaseType>(result);
+      if (baseType)
+        result = FVectorType::get(baseType, size);
+      else {
+        result = OpenVectorType::getChecked(
+            [&]() { return emitError(typeLoc); }, result, size);
+        if (!result)
+          return failure();
+      }
+      continue;
     }
+
+    // `color` is a contextual keyword, not a reserved word.  It is recognized
+    // only on the same line as the type it follows, where the grammar has no
+    // other use for an identifier, so a design that names something `color`
+    // keeps parsing.
+    if (getToken().is(FIRToken::identifier) && getTokenSpelling() == "color" &&
+        !getIndentation().has_value()) {
+      if (requireFeature(missingSpecFIRVersion, "colored types"))
+        return failure();
+      auto loc = getToken().getLoc();
+      consumeToken();
+      SmallVector<StringRef> layers;
+      do {
+        StringRef layer;
+        if (parseId(layer, "expected layer name"))
+          return failure();
+        layers.push_back(layer);
+      } while (consumeIf(FIRToken::period));
+      auto nestedLayers =
+          llvm::map_range(ArrayRef(layers).drop_front(), [&](StringRef a) {
+            return FlatSymbolRefAttr::get(getContext(), a);
+          });
+      auto color = SymbolRefAttr::get(getContext(), layers.front(),
+                                      llvm::to_vector(nestedLayers));
+      auto baseType = type_dyn_cast<FIRRTLBaseType>(result);
+      if (!baseType)
+        return emitError(loc, "only hardware types can be colored"), failure();
+      auto colored = withColor(baseType, color);
+      if (!colored)
+        return emitError(loc, "layer color is incomparable with a color "
+                              "written deeper in the type"),
+               failure();
+      result = colored;
+      continue;
+    }
+
+    break;
   }
 
   return success();
@@ -2137,6 +2179,17 @@ private:
       return failure();
     }
 
+    // The narrow inferReturnType overloads do not apply the layer-color join;
+    // that lives on the InferTypeOpInterface entry point, which this parser
+    // bypasses because it already knows the operand types.
+    auto operands = ValueRange(ArrayRef<Value>(vals));
+    auto colored = impl::joinOperandColors(type, operands, {});
+    if (!colored) {
+      (void)impl::joinOperandColors(type, operands, translateLocation(loc));
+      return failure();
+    }
+    type = colored;
+
     // Create the operation.
     auto op = T::create(builder, type, vals[Ms]..., ints[Ns]...);
     result = op.getResult();
@@ -2783,6 +2836,15 @@ ParseResult FIRStmtParser::parsePostFixDynamicSubscript(Value &result) {
                                        translateLocation(loc));
     return failure();
   }
+
+  // A dynamic index the read depends on colors the read.
+  auto operands = SmallVector<Value, 2>{result, index};
+  auto coloredType = impl::joinOperandColors(resultType, operands, {});
+  if (!coloredType) {
+    (void)impl::joinOperandColors(resultType, operands, translateLocation(loc));
+    return failure();
+  }
+  resultType = coloredType;
 
   // Create the result operation.
   auto op = SubaccessOp::create(builder, resultType, result, index);
