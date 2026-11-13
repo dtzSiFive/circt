@@ -50,6 +50,23 @@ class CheckLayers {
       layerBlockOps.push_back(layerBlockOp);
     });
 
+    // Colored hardware becomes layerblocks in LowerColors, which runs after
+    // this check, so it counts as one here, and so does a colored port, which
+    // LowerColoredPorts realizes in layerblocks.  One example is enough to
+    // report.
+    Operation *coloredOp = nullptr;
+    moduleOp->walk([&](Operation *op) {
+      if (!coloredOp && llvm::any_of(op->getResultTypes(), [](Type type) {
+            return containsColor(type);
+          }))
+        coloredOp = op;
+    });
+    std::optional<Location> coloredPort;
+    for (auto [type, loc] :
+         llvm::zip(moduleOp.getPortTypes(), moduleOp.getPortLocations()))
+      if (!coloredPort && containsColor(cast<TypeAttr>(type).getValue()))
+        coloredPort = cast<LocationAttr>(loc);
+
     bool isGCCompanion =
         AnnotationSet::hasAnnotation(moduleOp, companionAnnoClass);
 
@@ -59,7 +76,7 @@ class CheckLayers {
     // under a layer and it contains no layerblocks, then early exit to avoid
     // unnecessarily examining instantiation sites.
     if (!isGCCompanion && !transitiveModules.contains(moduleOp) &&
-        layerBlockOps.empty())
+        layerBlockOps.empty() && !coloredOp && !coloredPort)
       return;
 
     // Record instantiations of this module under layerblocks or modules that
@@ -78,8 +95,8 @@ class CheckLayers {
 
     // The module _may_ contain no errors if it is a Grand Central companion or
     // a transitive module.  Do a final check to ensure that an error exists.
-    if (layerBlockOps.empty() && instUnderLayerBlock.empty() &&
-        instUnderLayerModule.empty())
+    if (layerBlockOps.empty() && !coloredOp && !coloredPort &&
+        instUnderLayerBlock.empty() && instUnderLayerModule.empty())
       return;
 
     // Record that an error occurred and print out an error message on the
@@ -97,6 +114,11 @@ class CheckLayers {
 
     for (auto *layerBlockOp : layerBlockOps)
       diag.attachNote(layerBlockOp->getLoc()) << "illegal layerblock here";
+    if (coloredOp)
+      diag.attachNote(coloredOp->getLoc())
+          << "illegal layer-colored hardware here";
+    if (coloredPort)
+      diag.attachNote(*coloredPort) << "illegal layer-colored port here";
     for (auto *instUnderLayerBlock : instUnderLayerBlock)
       diag.attachNote(instUnderLayerBlock->getLoc())
           << "illegal instantiation under a layerblock here";

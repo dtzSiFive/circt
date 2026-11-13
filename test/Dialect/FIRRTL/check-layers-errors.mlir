@@ -200,3 +200,41 @@ firrtl.circuit "Foo" {
     }
   }
 }
+
+// -----
+
+// Layer-colored hardware becomes a layerblock, so a module that has some may
+// not be instantiated under a layerblock either.
+firrtl.circuit "Colored" {
+  firrtl.layer @A bind {}
+  firrtl.layer @B bind {}
+  // expected-error @below {{either contains layerblocks or has at least one instance that is or contains a Grand Central companion or layerblocks}}
+  firrtl.module @Child() {
+    // expected-note @below {{illegal layer-colored hardware here}}
+    %w = firrtl.wire : !firrtl.colored<uint<8>, @A>
+  }
+  firrtl.module @Colored() {
+    firrtl.layerblock @B {
+      // expected-note @below {{illegal instantiation under a layerblock here}}
+      firrtl.instance child @Child()
+    }
+  }
+}
+
+// -----
+
+// So does a module with a colored port, which LowerColoredPorts realizes in
+// layerblocks.
+firrtl.circuit "ColoredPort" {
+  firrtl.layer @A bind {}
+  // expected-error @below {{either contains layerblocks or has at least one instance that is or contains a Grand Central companion or layerblocks}}
+  // expected-note @below {{illegal layer-colored port here}}
+  firrtl.module @Child(in %i: !firrtl.colored<uint<8>, @A>) {}
+  firrtl.module @ColoredPort(in %v: !firrtl.uint<8>) {
+    firrtl.layerblock @A {
+      // expected-note @below {{illegal instantiation under a layerblock here}}
+      %child_i = firrtl.instance child @Child(in i: !firrtl.colored<uint<8>, @A>)
+      firrtl.connect %child_i, %v : !firrtl.colored<uint<8>, @A>, !firrtl.uint<8>
+    }
+  }
+}
