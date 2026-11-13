@@ -38,6 +38,11 @@
 // the port, under its name, and each colored ground leaf becomes a capability
 // port of its own, named by its path and pointing the way the leaf flows.
 //
+// A ground colored port the body only connects to an instance's colored port
+// of the same type is a pass-through: the module hands up the instance's
+// capability, or defines its probe from the instance's, and makes no target
+// or source of its own.
+//
 // A port with a symbol or an annotation, or whose colored leaves are not all
 // ground, or that holds analog or const data, is left alone, and LowerColors
 // refuses it as before.  Instance choices are left alone too, so a module with
@@ -49,6 +54,7 @@
 #include "circt/Dialect/FIRRTL/FIRRTLOps.h"
 #include "circt/Dialect/FIRRTL/FIRRTLTypes.h"
 #include "circt/Dialect/FIRRTL/FIRRTLUtils.h"
+#include "circt/Dialect/FIRRTL/LayerSet.h"
 #include "circt/Dialect/FIRRTL/Passes.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/Threading.h"
@@ -340,6 +346,74 @@ static Type getSlotType(const PortPlan &plan) {
   return getRealizedType(plan.leaves.front());
 }
 
+/// A ground colored port the body only connects to an instance's colored port
+/// of the same type is a pass-through: it hands up the instance's capability,
+/// or is defined from the instance's probe, where the instance's side was
+/// realized, and needs no target or source of its own.  Returns true if it
+/// was forwarded.
+static bool forwardPassThrough(BlockArgument arg, Value proxy) {
+  if (!proxy.hasOneUse())
+    return false;
+  auto connect = dyn_cast<FConnectLike>(*proxy.getUsers().begin());
+  if (!isa_and_nonnull<ConnectOp, MatchingConnectOp>(connect))
+    return false;
+  bool isInput = type_isa<SocketType>(arg.getType());
+  if ((connect.getSrc() == proxy) != isInput)
+    return false;
+  auto other = isInput ? connect.getDest() : connect.getSrc();
+  auto otherWire = other.getDefiningOp<WireOp>();
+  if (!otherWire || !other.hasNUses(2))
+    return false;
+
+  // The instance's side: its capability driven from that proxy, or its probe
+  // resolved into it.
+  Operation *realization = nullptr;
+  RefResolveOp resolve;
+  Value cap;
+  for (auto *user : other.getUsers()) {
+    if (user == connect.getOperation())
+      continue;
+    if (auto drive = dyn_cast<DriveOp>(user); drive && isInput) {
+      realization = drive;
+      cap = drive.getDest();
+    } else if (auto read = dyn_cast<FConnectLike>(user);
+               read && !isInput && read.getDest() == other) {
+      resolve = read.getSrc().getDefiningOp<RefResolveOp>();
+      if (!resolve || !resolve->hasOneUse())
+        return false;
+      realization = read;
+      cap = resolve.getRef();
+    }
+  }
+  if (!realization || cap.getType() != arg.getType() ||
+      !cap.getDefiningOp<InstanceOp>())
+    return false;
+
+  // The instance's side may stand no deeper than where the port exists.
+  auto module = cast<FModuleOp>(arg.getOwner()->getParentOp());
+  auto layers = module.getLayersAttr().getAsRange<SymbolRefAttr>();
+  LayerSet existence(layers.begin(), layers.end());
+  existence.insert(isInput ? type_cast<SocketType>(arg.getType()).getLayer()
+                           : type_cast<RefType>(arg.getType()).getLayer());
+  if (!llvm::all_of(getAmbientLayersAt(realization), [&](auto layer) {
+        return isLayerCompatibleWith(layer, existence);
+      }))
+    return false;
+
+  ImplicitLocOpBuilder builder(realization->getLoc(), realization);
+  if (isInput)
+    SocketDelegateOp::create(builder, arg, cap);
+  else
+    RefDefineOp::create(builder, arg, cap);
+  realization->erase();
+  if (resolve)
+    resolve.erase();
+  connect.erase();
+  otherWire.erase();
+  proxy.getDefiningOp()->erase();
+  return true;
+}
+
 static void rewriteModule(FModuleOp module, ArrayRef<PortPlan> plans) {
   auto *context = module.getContext();
   auto *body = module.getBodyBlock();
@@ -410,6 +484,8 @@ static void rewriteModule(FModuleOp module, ArrayRef<PortPlan> plans) {
          llvm::zip_equal(plan.leaves, leafIndices[index])) {
       auto arg = body->getArgument(capIndex);
       auto capType = getRealizedType(leaf);
+      if (leaf.path.empty() && forwardPassThrough(arg, proxy))
+        continue;
       builder.setInsertionPointToEnd(body);
       auto entered = enterColor(builder, leaf.color);
       assert(succeeded(entered) && "a module body is in no layer block");
