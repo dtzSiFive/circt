@@ -14,6 +14,7 @@
 #include "circt/Support/Utils.h"
 #include "mlir/IR/Threading.h"
 #include "llvm/ADT/STLExtras.h"
+#include <atomic>
 #include <optional>
 #include <type_traits>
 
@@ -314,11 +315,26 @@ struct SpecializeLayers {
     return RefType::get(base, refType.getForceable());
   }
 
+  /// Specialize a SocketType by specializing the layer color. If the socket is
+  /// colored with a disabled layer, this will return nullptr.  A socket is made
+  /// after enabled layers are specialized away, so a color enabled here is left
+  /// for the verifier to report: it names a layer that no longer exists.
+  SocketType specializeSocketType(SocketType socketType) {
+    auto newLayer = specializeLayerRef(socketType.getLayer());
+    if (!newLayer)
+      return nullptr;
+    if (!newLayer.getValue())
+      return socketType;
+    return SocketType::get(socketType.getType(), newLayer.getValue());
+  }
+
   Type specializeType(Type type) {
     if (auto refType = dyn_cast<RefType>(type))
       return specializeRefType(refType);
     if (auto baseType = dyn_cast<FIRRTLBaseType>(type))
       return specializeBaseType(baseType);
+    if (auto socketType = dyn_cast<SocketType>(type))
+      return specializeSocketType(socketType);
     return type;
   }
 
@@ -454,6 +470,54 @@ struct SpecializeLayers {
     insertionPoint.moveOpBefore(refDefine);
   }
 
+  void specializeOp(SocketOp socket, InsertionPoint &insertionPoint,
+                    DenseSet<Attribute> &removedSyms) {
+    if (specializeValue(socket.getCap())) {
+      // The data carries the socket's color, or none.
+      specializeValue(socket.getData());
+      insertionPoint.moveOpBefore(socket);
+      return;
+    }
+    // The color is disabled, so the socket does not exist in this build and
+    // neither does the obligation it raises.  After LowerColors every read of
+    // its data sits in a layer block of the color, and this block is walked
+    // in reverse, so those blocks are already gone.  A read that is left was
+    // never placed by LowerColors.
+    if (!socket.getData().use_empty()) {
+      socket.emitOpError("is colored with a disabled layer but its data is "
+                         "still read outside a layer block of that color; "
+                         "colored hardware must be lowered first");
+      anyFailed = true;
+      insertionPoint.moveOpBefore(socket);
+      return;
+    }
+    // Sockets carry no inner symbol, so there is nothing to record.
+    socket.erase();
+  }
+
+  /// Erase a socket statement whose capability is colored with a disabled
+  /// layer.  Both socket statements name the capability as `dest`, so the
+  /// color they answer to is the one on that operand's type.
+  template <typename OpTy>
+  void specializeSocketStatement(OpTy op, InsertionPoint &insertionPoint) {
+    if (auto layerRef = op.getDest().getType().getLayer())
+      if (!specializeLayerRef(layerRef)) {
+        op->erase();
+        return;
+      }
+    insertionPoint.moveOpBefore(op);
+  }
+
+  void specializeOp(SocketDelegateOp delegate, InsertionPoint &insertionPoint,
+                    DenseSet<Attribute> &removedSyms) {
+    specializeSocketStatement(delegate, insertionPoint);
+  }
+
+  void specializeOp(DriveOp drive, InsertionPoint &insertionPoint,
+                    DenseSet<Attribute> &removedSyms) {
+    specializeSocketStatement(drive, insertionPoint);
+  }
+
   void specializeOp(RefSubOp refSub, InsertionPoint &insertionPoint,
                     DenseSet<Attribute> &removedSyms) {
     if (specializeValue(refSub->getResult(0)))
@@ -480,7 +544,8 @@ struct SpecializeLayers {
     for (auto &op : llvm::make_early_inc_range(llvm::reverse(*block))) {
       TypeSwitch<Operation *>(&op)
           .Case<LayerBlockOp, WhenOp, MatchOp, InstanceOp, InstanceChoiceOp,
-                WireOp, RefDefineOp, RefSubOp, RefCastOp>(
+                WireOp, RefDefineOp, RefSubOp, RefCastOp, SocketOp,
+                SocketDelegateOp, DriveOp>(
               [&](auto op) { specializeOp(op, insertionPoint, removedSyms); })
           .Default([&](Operation *op) {
             // By default all operations should be inlined from an enabled
@@ -662,6 +727,9 @@ struct SpecializeLayers {
     handleLayer(layer, Block::iterator(layer), "");
   }
 
+  /// Set when a module could not be specialized and has been diagnosed.
+  std::atomic<bool> anyFailed = false;
+
   void operator()() {
     // Gather all operations we need to specialize, and all the ops that we
     // need to clean. We specialize layers and module's enable layers here
@@ -818,7 +886,11 @@ struct SpecializeLayersPass
       return markAllAnalysesPreserved();
 
     // Run specialization on our circuit.
-    SpecializeLayers(circuit, specializations, defaultSpecialization)();
+    SpecializeLayers specializer(circuit, specializations,
+                                 defaultSpecialization);
+    specializer();
+    if (specializer.anyFailed)
+      return signalPassFailure();
   }
 };
 } // end anonymous namespace

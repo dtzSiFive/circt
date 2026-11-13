@@ -277,6 +277,7 @@ private:
   void splitInvalid(InvalidValueOp op);
   void moveExpr(Operation *op);
   void moveStatement(Operation *op);
+  void lowerSocket(SocketOp socket);
 
   MLIRContext *getContext() { return module.getContext(); }
 
@@ -742,6 +743,19 @@ void ColorSplitter::moveStatement(Operation *op) {
   op->moveBefore(builder.getInsertionBlock(), builder.getInsertionPoint());
 }
 
+void ColorSplitter::lowerSocket(SocketOp socket) {
+  // A socket stays where it is declared.  Its capability's type keeps the
+  // color, which is what the socket lowering reads, so drives and delegates
+  // are untouched.  Only the data is hardware of the socket's color: it drops
+  // the color, and its readers go to the block of that color, exactly as the
+  // readers of an expression moved whole do.
+  auto data = socket.getData();
+  auto color = data.getType().getColor();
+  assert(color && "only a socket with colored data reaches here");
+  data.setType(data.getType().getAllColorDroppedType());
+  movedValues[data] = color;
+}
+
 void ColorSplitter::adoptLayerBlock(LayerBlockOp layerBlock) {
   // A layerblock colors what is declared in it, so its contents belong in the
   // one block this pass keeps per layer, next to the parts of declarations
@@ -884,6 +898,7 @@ void ColorSplitter::processOp(Operation &op) {
                   type_cast<FIRRTLType>(decl.getResult().getType()),
                   decl.getName());
       })
+      .Case<SocketOp>([&](SocketOp socket) { lowerSocket(socket); })
       .Case<SubfieldOp>([&](SubfieldOp sub) { splitSubfield(sub); })
       .Case<SubindexOp>([&](SubindexOp sub) { splitSubindex(sub); })
       .Case<InvalidValueOp>([&](InvalidValueOp inv) { splitInvalid(inv); })
