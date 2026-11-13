@@ -331,6 +331,67 @@ mapBaseTypeNullable(FIRRTLType type,
 /// so lowering gives it no initializer.
 constexpr llvm::StringLiteral xmrDrivenAttrName = "firrtl.xmr_driven";
 
+/// The four places a live socket capability value can be held.
+enum class SocketNodeKind { Decl, Wire, Port, Instance };
+
+/// Classify a socket-typed value by where it is held.  `capability` must
+/// be socket-typed (callers already know this from context; this is not
+/// a type test).
+SocketNodeKind classifySocketCapabilityNode(Value capability);
+
+/// The socket capability graph is built from three edge kinds; see
+/// `walkSocketCapabilityEdges`.
+enum class SocketCapabilityEdgeKind {
+  /// A `firrtl.socket` declaration: `dest` is the data result, `src` the
+  /// cap result.  The two are two views of one value, not a directed
+  /// dataflow step; callers that need direction pick their own.
+  Decl,
+  /// A `firrtl.socket.delegate`: `dest`/`src` are exactly the
+  /// delegate's own operands, unreversed.  Capability routing points up (src is
+  /// the
+  /// more-local socket, dest the more-exported one); the value that
+  /// eventually arrives flows the other way once resolved, which is why
+  /// some callers (e.g. dataflow-direction analyses) deliberately swap
+  /// dest/src for this edge kind while others (e.g. reset-network
+  /// unification) do not care.
+  Delegate,
+  /// A `firrtl.drive`: `dest` is the claimed capability, `src` the
+  /// driver value.
+  Drive,
+};
+
+/// One socket capability graph edge, exactly as it appears on the
+/// defining op -- `dest`/`src` are never reordered here, so callers apply
+/// their own directional semantics per `kind`.
+struct SocketCapabilityEdge {
+  SocketCapabilityEdgeKind kind;
+  Value dest;
+  Value src;
+  Operation *op;
+};
+
+/// Walk every socket capability edge in `module`: each `firrtl.socket`
+/// declaration, each `firrtl.socket.delegate` (including a socket-typed
+/// wire's arrival or onward routing), and each `firrtl.drive`.  A
+/// multi-hop wire chain (wire -> wire -> ...) is walked link by link,
+/// one edge per delegate -- never pre-collapsed -- so callers see exactly
+/// the same edges whether a chain is direct or routed through any number
+/// of wire hops.  Socket-typed wires are otherwise unremarkable in this
+/// walk: nothing here special-cases wire vs. port vs. instance-result as
+/// an edge endpoint; use `classifySocketCapabilityNode` if a caller
+/// needs that distinction.
+///
+/// Users: CheckCombLoops consumes this (IMDeadCodeElim tests
+/// SocketDelegateOp directly, since its liveness propagation is
+/// demand-driven rather than a batch walk). InferWidths and InferResets
+/// deliberately do not: their socket handling piggybacks on the same
+/// generic FConnectLike/type-unification traversal that already handles
+/// every other connect-like op, so routing this through a socket-only
+/// walker would reintroduce the special-casing that traversal exists to
+/// avoid.
+void walkSocketCapabilityEdges(
+    FModuleOp module, llvm::function_ref<void(SocketCapabilityEdge)> callback);
+
 /// Given a type, return the corresponding lowered type for the HW dialect.
 /// Non-FIRRTL types are simply passed through. This returns a null type if it
 /// cannot be lowered. The optional function is required to specify how to lower

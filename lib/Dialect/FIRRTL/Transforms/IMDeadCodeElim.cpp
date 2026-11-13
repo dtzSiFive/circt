@@ -42,7 +42,7 @@ static bool hasUnknownSideEffect(Operation *op) {
 
 /// Return true if this is a wire or a register or a node.
 static bool isDeclaration(Operation *op) {
-  return isa<WireOp, RegResetOp, RegOp, NodeOp, MemOp>(op);
+  return isa<WireOp, RegResetOp, RegOp, NodeOp, MemOp, SocketOp>(op);
 }
 
 /// Return true if this is a wire or register we're allowed to delete.
@@ -152,10 +152,19 @@ void IMDeadCodeElimPass::visitFInstanceLikeOp(FInstanceLike instanceLike) {
   for (auto hierPath : instanceToHierPaths[instance])
     markAlive(hierPath);
 
-  // Input ports get alive only when the instance is alive.
+  // Input ports get alive only when the instance is alive.  Socket
+  // output ports join them because the obligation counter-flows: a live
+  // capability port owes its driver to this instance's claim, so the
+  // claim is what the port keeps alive, not the other way around.
+  //
+  // This is the same rule visitValue applies when a port becomes alive
+  // after its instance.  Both directions are needed: neither event
+  // implies the other, and the propagation only happens on whichever
+  // comes second.
   for (auto &blockArg : module.getBody().getArguments()) {
     auto portNo = blockArg.getArgNumber();
-    if (module.getPortDirection(portNo) == Direction::In &&
+    if ((module.getPortDirection(portNo) == Direction::In ||
+         type_isa<SocketType>(blockArg.getType())) &&
         isKnownAlive(module.getArgument(portNo)))
       markAlive(instance.getResult(portNo));
   }
@@ -222,8 +231,11 @@ void IMDeadCodeElimPass::markFInstanceLikeOp(FInstanceLike instanceLike) {
     if (!isa<FModuleOp>(op)) {
       auto module = dyn_cast<FModuleLike>(op);
       for (auto resultNo : llvm::seq(0u, instance.getNumResults())) {
-        // If this is an output to the extmodule, we can ignore it.
-        if (module.getPortDirection(resultNo) == Direction::Out)
+        // If this is an output to the extmodule, we can ignore it -- unless
+        // it is a socket: the capability flows out, so the data flows in,
+        // and its consumer is on the far side of the ABI boundary.
+        if (module.getPortDirection(resultNo) == Direction::Out &&
+            !type_isa<SocketType>(instance.getResult(resultNo).getType()))
           continue;
 
         // Otherwise this is an input from it or an inout, mark it as alive.
@@ -541,7 +553,11 @@ void IMDeadCodeElimPass::visitValue(Value value) {
       // If the port is input, it's necessary to mark corresponding input ports
       // of instances as alive. We don't have to propagate the liveness of
       // output ports.
-      if (portDirection == Direction::In) {
+      // Socket output ports also propagate: the obligation exported through
+      // the port must reach the parent's claim, so the instance-side
+      // capability is alive whenever the port is.
+      if (portDirection == Direction::In ||
+          type_isa<SocketType>(blockArg.getType())) {
         for (auto *instRec : instanceGraph->lookup(module)->uses()) {
           // If this is not an instance, it must be marked overdefined already.
           if (auto instance = instRec->getInstance<InstanceOp>()) {
@@ -604,12 +620,30 @@ void IMDeadCodeElimPass::visitValue(Value value) {
     markAlive(fop.getData());
     markAlive(fop.getDataRef());
   }
+
+  // If either result of a socket declaration is alive, they both are: the
+  // capability chain is the data result's one driver, so a live reader
+  // keeps the whole obligation chain, and sockets die whole or not at all.
+  if (auto socket = value.getDefiningOp<SocketOp>()) {
+    markAlive(socket.getData());
+    markAlive(socket.getCap());
+  }
 }
 
 void IMDeadCodeElimPass::visitConnect(FConnectLike connect) {
   // If the dest is alive, mark the source value as alive.
   if (isKnownAlive(connect.getDest()))
     markAlive(connect.getSrc());
+
+  // Socket routing carries the obligation from src up to dest, the reverse
+  // of dataflow: a live capability keeps the port (or wire hop) it
+  // exports through, so the parent's claim stays reachable. Only a
+  // delegate (sharing CheckCombLoops's identical reversal) has this
+  // reverse edge; a drive's source being alive says nothing about the
+  // socket.
+  if (isa<SocketDelegateOp>(connect.getOperation()) &&
+      isKnownAlive(connect.getSrc()))
+    markAlive(connect.getDest());
 }
 
 void IMDeadCodeElimPass::visitSubelement(Operation *op) {

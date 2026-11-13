@@ -29,6 +29,10 @@
 // Debug ports on FIRRTL memories are not currently supported,
 // but CHIRRTL debug ports are handled.
 //
+// Sockets pass through untouched: they are not references (socket
+// routing is its own op, firrtl.socket.delegate, which this pass never
+// sees as a ref op), and LowerXMR is their lowering.
+//
 //===----------------------------------------------------------------------===//
 
 #include "circt/Dialect/FIRRTL/CHIRRTLDialect.h"

@@ -93,6 +93,20 @@ public:
                       });
     }
 
+    // The socket capability graph (decl, delegate, drive -- including
+    // through any number of wire hops) is recorded through the shared
+    // enumeration: a delegate's apparent direction is inverted (the
+    // capability routes up, the resolved value flows down), while a decl
+    // or drive records dataflow in the edge's own direction. The op-kind
+    // walk below skips delegates and drives entirely so this graph is
+    // recorded exactly once.
+    walkSocketCapabilityEdges(module, [&](SocketCapabilityEdge edge) {
+      if (edge.kind == SocketCapabilityEdgeKind::Delegate)
+        recordDataflow(edge.src, edge.dest);
+      else
+        recordDataflow(edge.dest, edge.src);
+    });
+
     walk(module, [&](Operation *op) {
       llvm::TypeSwitch<Operation *>(op)
           .Case<hw::CombDataFlow>([&](hw::CombDataFlow df) {
@@ -124,6 +138,9 @@ public:
               return;
             // Dataflow from dst to src, for RWProbe.
             probesReferToSameData(def.getSrc(), def.getDest());
+          })
+          .Case<SocketDelegateOp, DriveOp>([](auto) {
+            // Handled by walkSocketCapabilityEdges above.
           })
           .Case<RefForceOp, RefForceInitialOp>(
               [&](auto ref) { handleRefForce(ref.getDest(), ref.getSrc()); })

@@ -1058,6 +1058,44 @@ circt::firrtl::maybeStringToLocation(StringRef spelling, bool skipParsing,
   return {true, result};
 }
 
+//===----------------------------------------------------------------------===//
+// Socket capability graph
+//===----------------------------------------------------------------------===//
+
+SocketNodeKind circt::firrtl::classifySocketCapabilityNode(Value capability) {
+  if (isa<BlockArgument>(capability))
+    return SocketNodeKind::Port;
+  auto *op = capability.getDefiningOp();
+  if (isa<SocketOp>(op))
+    return SocketNodeKind::Decl;
+  if (isa<WireOp>(op))
+    return SocketNodeKind::Wire;
+  bool isInstance = isa<InstanceOp, InstanceChoiceOp>(op);
+  assert(isInstance && "unexpected owner of a socket capability value");
+  return SocketNodeKind::Instance;
+}
+
+void circt::firrtl::walkSocketCapabilityEdges(
+    FModuleOp module, llvm::function_ref<void(SocketCapabilityEdge)> callback) {
+  module.walk([&](Operation *op) {
+    if (auto socket = dyn_cast<SocketOp>(op)) {
+      callback({SocketCapabilityEdgeKind::Decl, socket.getData(),
+                socket.getCap(), op});
+      return;
+    }
+    if (auto fwd = dyn_cast<SocketDelegateOp>(op)) {
+      callback({SocketCapabilityEdgeKind::Delegate, fwd.getDest(), fwd.getSrc(),
+                op});
+      return;
+    }
+    if (auto drive = dyn_cast<DriveOp>(op)) {
+      callback({SocketCapabilityEdgeKind::Drive, drive.getDest(),
+                drive.getSrc(), op});
+      return;
+    }
+  });
+}
+
 /// Given a type, return the corresponding lowered type for the HW dialect.
 /// Non-FIRRTL types are simply passed through. This returns a null type if it
 /// cannot be lowered.

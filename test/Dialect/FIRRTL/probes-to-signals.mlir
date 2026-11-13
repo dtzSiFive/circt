@@ -3,6 +3,7 @@
 
 // CHECK-LABEL: "SimpleOneLevel"
 firrtl.circuit "SimpleOneLevel" {
+  firrtl.layer @S bind {}
   firrtl.module private @Test(out %x: !firrtl.probe<uint<2>>) {
     %w = firrtl.wire : !firrtl.uint<2>
     %zero = firrtl.constant 0 : !firrtl.uint<2>
@@ -170,3 +171,34 @@ firrtl.circuit "RWProbeOp" {
   }
 }
 
+
+// -----
+
+// Sockets pass through untouched: they are not references, and LowerXMR
+// is their lowering. Probes in the same module still convert.
+// CHECK-LABEL: "SocketsPassThrough"
+firrtl.circuit "SocketsPassThrough" {
+  firrtl.layer @A bind {}
+  // CHECK: firrtl.module @Leaf(in %x: !firrtl.uint<1>, out %s_cap: !firrtl.socket<uint<1>, @A>, out %p: !firrtl.uint<1>)
+  // CHECK: %s, %s_cap_0 = firrtl.socket
+  // CHECK: firrtl.socket.delegate %s_cap, %s_cap_0 : !firrtl.socket<uint<1>, @A>
+  // CHECK: firrtl.matchingconnect %p, %x
+  firrtl.module @Leaf(in %x: !firrtl.uint<1>, out %s_cap: !firrtl.socket<uint<1>, @A>, out %p: !firrtl.probe<uint<1>>) {
+    firrtl.layerblock @A {
+      %s, %s_cap_0 = firrtl.socket : !firrtl.uint<1>, !firrtl.socket<uint<1>, @A>
+      firrtl.socket.delegate %s_cap, %s_cap_0 : !firrtl.socket<uint<1>, @A>
+    }
+    %ref = firrtl.ref.send %x : !firrtl.uint<1>
+    firrtl.ref.define %p, %ref : !firrtl.probe<uint<1>>
+  }
+  // CHECK: firrtl.module @SocketsPassThrough
+  // CHECK: firrtl.drive %leaf_s_cap, %x : !firrtl.uint<1>, !firrtl.socket<uint<1>, @A>
+  firrtl.module @SocketsPassThrough(in %x: !firrtl.uint<1>) {
+    %leaf_x, %leaf_s_cap, %leaf_p = firrtl.instance leaf @Leaf(in x: !firrtl.uint<1>, out s_cap: !firrtl.socket<uint<1>, @A>, out p: !firrtl.probe<uint<1>>)
+    firrtl.matchingconnect %leaf_x, %x : !firrtl.uint<1>
+    firrtl.layerblock @A {
+      firrtl.drive %leaf_s_cap, %x : !firrtl.uint<1>, !firrtl.socket<uint<1>, @A>
+    }
+    %read = firrtl.ref.resolve %leaf_p : !firrtl.probe<uint<1>>
+  }
+}

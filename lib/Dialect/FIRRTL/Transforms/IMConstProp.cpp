@@ -575,7 +575,12 @@ void IMConstPropPass::markBlockExecutable(Block *block) {
 
 void IMConstPropPass::markWireOp(WireOp wire) {
   auto type = type_dyn_cast<FIRRTLType>(wire.getResult().getType());
-  if (!type || hasDontTouch(wire.getResult()) || wire.isForceable()) {
+  // A socket-typed wire relays a capability this pass does not model, and
+  // nothing need ever visit a connect into it: the capability routed in may
+  // come from an instance whose port this pass never assigns a value.  Left
+  // Unknown, the rewrite would delete that connect.
+  if (!type || type_isa<SocketType>(type) || hasDontTouch(wire.getResult()) ||
+      wire.isForceable()) {
     for (auto result : wire.getResults())
       markOverdefined(result);
     return;
@@ -721,6 +726,35 @@ void IMConstPropPass::visitConnectLike(FConnectLike connect,
   auto destType = connect.getDest().getType();
   if (auto refType = type_dyn_cast<RefType>(destType))
     destType = refType.getType();
+
+  // Socket capabilities are not modeled here, deliberately.
+  //
+  // A read capability co-flows: `ref.define` moves the reference src->dest
+  // and the value rides along with it, so this pass's src->dest reading of
+  // an FConnectLike is correct for probes.  A write capability
+  // counter-flows: `socket.delegate` routes the capability src->dest while
+  // the value it obliges travels dest->src.  `drive` is co-flow like a
+  // connect, but modeling it alone buys nothing, since the chain it feeds
+  // is delegates.
+  //
+  // So do not "fix" this by unwrapping SocketType alongside RefType above:
+  // that lands the socket types in the field-offset math and starts
+  // propagating delegates backwards.  Teaching this pass sockets means
+  // modeling the reversed edge plus a socket-decl cap->data rule, not
+  // widening a type test.
+  //
+  // Not modeling a socket is not the same as leaving its destination
+  // Unknown, though.  The rewrite below deletes any connect into a wire
+  // whose lattice is not overdefined, on the reading that Unknown means
+  // "never assigned a non-constant".  A socket-typed wire is what the
+  // Inliner leaves for a module with a socket port; with its destination
+  // Unknown, its delegate and its drive were both deleted and the socket's
+  // target was emitted with no driver.  Overdefined is this pass's "do not
+  // touch".
+  if (type_isa<SocketType>(destType)) {
+    markOverdefined(connect.getDest());
+    return;
+  }
 
   // Mark foreign types as overdefined.
   if (!isa<FIRRTLType>(destType)) {

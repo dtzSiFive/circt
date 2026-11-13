@@ -899,3 +899,72 @@ firrtl.circuit "InstanceChoice" {
     }
   }
 }
+
+// -----
+
+// A CLAIM IS A DRIVER.  Demand reaches a declaration's drivers so they
+// are not deleted as unused; a socket's driver is the `drive` that
+// claims its capability, which arrives from elsewhere exactly as a
+// connect to a wire does.  Miss that and the drive is undemanded, and an
+// undemanded connect is deleted -- leaving the socket alive and
+// undriven, which is the one state the coverage law exists to forbid.
+// CHECK-LABEL: firrtl.module @SocketClaimIsADriver
+firrtl.circuit "SocketClaimIsADriver" {
+  firrtl.layer @A bind {}
+  firrtl.module @SocketClaimIsADriver(in %x: !firrtl.uint<8>) {
+    %v, %c = firrtl.socket : !firrtl.uint<8>, !firrtl.socket<uint<8>, @A>
+    firrtl.layerblock @A {
+      // CHECK: firrtl.drive
+      firrtl.drive %c, %x : !firrtl.uint<8>, !firrtl.socket<uint<8>, @A>
+      %n = firrtl.node interesting_name %v : !firrtl.uint<8>
+    }
+  }
+}
+
+// -----
+
+// The same for a capability held through an instance: the port's
+// direction is Out, but the value it obliges travels the other way, so
+// direction alone is the wrong question.
+// CHECK-LABEL: firrtl.module @InstanceClaimIsADriver
+firrtl.circuit "InstanceClaimIsADriver" {
+  firrtl.layer @A bind {}
+  firrtl.module @Child(out %cap: !firrtl.socket<uint<8>, @A>) {
+    %v, %c = firrtl.socket : !firrtl.uint<8>, !firrtl.socket<uint<8>, @A>
+    firrtl.socket.delegate %cap, %c : !firrtl.socket<uint<8>, @A>
+    firrtl.layerblock @A {
+      %n = firrtl.node interesting_name %v : !firrtl.uint<8>
+    }
+  }
+  firrtl.module @InstanceClaimIsADriver(in %x: !firrtl.uint<8>) {
+    %child_cap = firrtl.instance child @Child(out cap: !firrtl.socket<uint<8>, @A>)
+    firrtl.layerblock @A {
+      // CHECK: firrtl.drive
+      firrtl.drive %child_cap, %x : !firrtl.uint<8>, !firrtl.socket<uint<8>, @A>
+    }
+  }
+}
+
+// -----
+
+// The same for a capability relayed through a socket-typed wire, as the
+// Inliner leaves for an inlined socket port.  The capability is the
+// delegate's source, not its destination, so the delegate must be counted
+// among the socket's drivers; otherwise nothing demands the wire or the
+// drive on it.
+// CHECK-LABEL: firrtl.module @InlinedSocketPort
+firrtl.circuit "InlinedSocketPort" {
+  firrtl.layer @A bind {}
+  firrtl.module @InlinedSocketPort(in %x: !firrtl.uint<8>) {
+    %w = firrtl.wire : !firrtl.socket<uint<8>, @A>
+    %v, %c = firrtl.socket : !firrtl.uint<8>, !firrtl.socket<uint<8>, @A>
+    // CHECK: firrtl.socket.delegate
+    firrtl.socket.delegate %w, %c : !firrtl.socket<uint<8>, @A>
+    firrtl.layerblock @A {
+      %n = firrtl.node interesting_name %v : !firrtl.uint<8>
+      // CHECK: firrtl.drive
+      firrtl.drive %w, %x : !firrtl.uint<8>, !firrtl.socket<uint<8>, @A>
+    }
+  }
+}
+

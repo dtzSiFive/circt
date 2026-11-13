@@ -329,6 +329,17 @@ void DemandInfo::updateConnects(WorkStack &work, Value value, Demand demand) {
         if (connect.getDest() == top.value) {
           update(work, connect, demand);
         }
+        // A socket capability counter-flows: a delegate that routes it
+        // onward is how its driver arrives, so the delegate is one of its
+        // drivers even though the capability is the delegate's source.
+        // Through a port that was already true by the port's own demand;
+        // through a socket-typed wire, which the Inliner leaves for an
+        // inlined socket port, nothing else demands the delegate, the
+        // wire, or the drive on the wire, and an undemanded connect is
+        // deleted.
+        else if (isa<SocketDelegateOp>(user) && connect.getSrc() == top.value) {
+          update(work, connect, demand);
+        }
         continue;
       }
       if (isa<SubfieldOp, SubindexOp, SubaccessOp, ObjectSubfieldOp>(user)) {
@@ -342,13 +353,24 @@ void DemandInfo::updateConnects(WorkStack &work, Value value, Demand demand) {
 
 void DemandInfo::updateConnects(WorkStack &work, Operation *op, Demand demand) {
   TypeSwitch<Operation *>(op)
-      .Case<WireOp, RegResetOp, RegOp, MemOp, ObjectOp>([&](auto op) {
+      // A socket joins the hardware declarations here for the same reason
+      // they are here: its capability result is driven from elsewhere, by
+      // the `drive` that claims it, and that claim is a driver of this
+      // declaration exactly as a connect is a driver of a wire.
+      .Case<WireOp, RegResetOp, RegOp, MemOp, ObjectOp, SocketOp>([&](auto op) {
         for (auto result : op->getResults())
           updateConnects(work, result, demand);
       })
       .Case<InstanceOp, InstanceChoiceOp>([&](auto op) {
+        // Input ports are driven from here, so their drivers are
+        // demanded wherever the instance is.  A socket output port is
+        // too: the capability travels up but the value it obliges
+        // travels down, so the claim on it is a driver like any other.
+        // Reading direction alone would leave that claim undemanded, and
+        // an undemanded connect is deleted.
         for (auto [i, dir] : llvm::enumerate(op.getPortDirections()))
-          if (direction::get(dir) == Direction::In)
+          if (direction::get(dir) == Direction::In ||
+              type_isa<SocketType>(op->getResult(i).getType()))
             updateConnects(work, op->getResult(i), demand);
       });
 }
