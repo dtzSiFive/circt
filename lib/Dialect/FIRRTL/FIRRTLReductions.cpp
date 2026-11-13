@@ -221,8 +221,8 @@ struct FIRRTLModuleExternalizer : public OpReduction<FModuleOp> {
     for (auto attr : module.getPortTypes()) {
       auto type = cast<TypeAttr>(attr).getValue();
       if (auto refType = type_dyn_cast<RefType>(type))
-        if (auto layer = refType.getLayer())
-          layers.insert(layer);
+        if (auto color = refType.getColor())
+          layers.insert(color);
     }
     SmallVector<Attribute, 4> layersArray;
     layersArray.reserve(layers.size());

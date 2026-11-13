@@ -87,7 +87,7 @@ public:
     if (!refType)
       return Type();
 
-    if (refType.getLayer())
+    if (refType.getColor())
       return err("layer-colored probes not supported");
 
     // Otherwise, this maps to the probed type.

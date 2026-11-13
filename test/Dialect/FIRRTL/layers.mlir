@@ -129,6 +129,16 @@ firrtl.circuit "Test" {
     }
   }
 
+  // A probe of a type with no leaf has nothing to read, so it may be defined
+  // under a layerblock.
+  firrtl.module @DefineLeaflessProbeUnderLayerBlock(out %o : !firrtl.probe<bundle<>>) {
+    firrtl.layerblock @A {
+      %w = firrtl.wire : !firrtl.bundle<>
+      %r = firrtl.ref.send %w : !firrtl.bundle<>
+      firrtl.ref.define %o, %r : !firrtl.probe<bundle<>>
+    }
+  }
+
   firrtl.module @CastAwayColorUnderLayerBlock(out %o : !firrtl.probe<uint<1>>) {
     %w = firrtl.wire : !firrtl.probe<uint<1>, @A>
 

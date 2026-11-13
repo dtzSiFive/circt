@@ -289,6 +289,20 @@ mlir::SymbolRefAttr meetColors(mlir::SymbolRefAttr lhs,
 FIRRTLType withColor(FIRRTLType type, mlir::SymbolRefAttr color);
 FIRRTLBaseType withColor(FIRRTLBaseType type, mlir::SymbolRefAttr color);
 
+/// Return `type` with every colored leaf recolored to `map(color)`.  Uncolored
+/// leaves are left alone, and a null result drops the leaf's color.  Types
+/// that cannot carry a color are returned unchanged.
+FIRRTLType
+mapColors(FIRRTLType type,
+          llvm::function_ref<mlir::SymbolRefAttr(mlir::SymbolRefAttr)> map);
+FIRRTLBaseType
+mapColors(FIRRTLBaseType type,
+          llvm::function_ref<mlir::SymbolRefAttr(mlir::SymbolRefAttr)> map);
+
+/// Return true if `type` has a leaf: a ground value, or the tag of an enum
+/// with no other leaf.  A type with no leaf holds no data and is uncolored.
+bool hasLeaf(FIRRTLType type);
+
 /// The floor color of a type: the meet of the colors of its leaves, i.e. the
 /// deepest color the whole value is known to exist under.  Null when any leaf
 /// is uncolored, and null for an aggregate with no leaves.  This is a derived

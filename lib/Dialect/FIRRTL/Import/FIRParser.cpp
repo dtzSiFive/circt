@@ -283,6 +283,7 @@ struct FIRParser {
   ParseResult parseFieldIdSeq(SmallVectorImpl<StringRef> &result,
                               const Twine &message);
   ParseResult parseEnumType(FIRRTLType &result);
+  ParseResult parseLayerColor(SymbolRefAttr &result, SMLoc &loc);
   ParseResult parseListType(FIRRTLType &result);
   ParseResult parseOptionType(FIRRTLType &result);
   ParseResult parseRegistryType(FIRRTLType &result);
@@ -912,6 +913,30 @@ ParseResult FIRParser::parsePropertyType(PropertyType &result,
   return success();
 }
 
+/// layer-color ::= id ('.' id)*
+///
+/// The color of a probe type, following the comma that introduces it.
+/// `loc` is updated to the last name parsed, which is where the enclosing
+/// type's remaining diagnostics point.
+ParseResult FIRParser::parseLayerColor(SymbolRefAttr &result, SMLoc &loc) {
+  SmallVector<StringRef> layers;
+  do {
+    StringRef layer;
+    loc = getToken().getLoc();
+    if (parseId(layer, "expected layer name"))
+      return failure();
+    layers.push_back(layer);
+  } while (consumeIf(FIRToken::period));
+
+  auto nestedLayers =
+      llvm::map_range(ArrayRef(layers).drop_front(), [&](StringRef a) {
+        return FlatSymbolRefAttr::get(getContext(), a);
+      });
+  result = SymbolRefAttr::get(getContext(), layers.front(),
+                              llvm::to_vector(nestedLayers));
+  return success();
+}
+
 /// list-type ::= 'List' '<' type '>'
 ParseResult FIRParser::parseListType(FIRRTLType &result) {
   consumeToken(FIRToken::kw_List);
@@ -1110,18 +1135,11 @@ ParseResult FIRParser::parseType(FIRRTLType &result, const Twine &message) {
         parseType(type, "expected probe data type"))
       return failure();
 
-    SmallVector<StringRef> layers;
+    SymbolRefAttr layer;
     if (consumeIf(FIRToken::comma)) {
-      if (requireFeature({4, 0, 0}, "colored probes"))
+      if (requireFeature({4, 0, 0}, "colored probes") ||
+          parseLayerColor(layer, loc))
         return failure();
-      // Probe Color
-      do {
-        StringRef layer;
-        loc = getToken().getLoc();
-        if (parseId(layer, "expected layer name"))
-          return failure();
-        layers.push_back(layer);
-      } while (consumeIf(FIRToken::period));
     }
 
     if (!consumeIf(FIRToken::greater))
@@ -1139,15 +1157,12 @@ ParseResult FIRParser::parseType(FIRRTLType &result, const Twine &message) {
     if (forceable && innerType.containsConst())
       return emitError(loc, "rwprobe cannot contain const");
 
-    SymbolRefAttr layer;
-    if (!layers.empty()) {
-      auto nestedLayers =
-          llvm::map_range(ArrayRef(layers).drop_front(), [&](StringRef a) {
-            return FlatSymbolRefAttr::get(getContext(), a);
-          });
-      layer = SymbolRefAttr::get(getContext(), layers.front(),
-                                 llvm::to_vector(nestedLayers));
-    }
+    // A probe's layer parameter and the colors of the probed data must be
+    // comparable; the type verifier says so, and constructing the type without
+    // asking would assert rather than diagnose.
+    if (failed(RefType::verify([&]() { return emitError(loc); }, innerType,
+                               forceable, layer)))
+      return failure();
 
     result = RefType::get(innerType, forceable, layer);
     break;

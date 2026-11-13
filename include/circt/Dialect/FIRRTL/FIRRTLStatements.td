@@ -419,11 +419,15 @@ def ForceOp : FIRRTLOp<"force", [SameTypeOperands]> {
 
 //===- Reference force/release --------------------------------------------===//
 
+// Layer colors are not compared: a probe's type keeps only the colors deeper
+// than its layer, and where a force may stand is its layer verifier's to say.
 class ForceRefTypeConstraint<string ref, string base> : PredOpTrait<
         "reference type of " # ref # " should be RWProbe of " # base,
         CPred<[{
-          firrtl::type_cast<RefType>($}] # ref # [{.getType()).getType() ==
-          firrtl::type_cast<FIRRTLBaseType>($}] # base # [{.getType()).getAllConstDroppedType()
+          firrtl::type_cast<RefType>($}] # ref # [{.getType()).getType()
+            .getAllColorDroppedType() ==
+          firrtl::type_cast<FIRRTLBaseType>($}] # base # [{.getType())
+            .getAllConstDroppedType().getAllColorDroppedType()
         }]>>;
 
 def RefForceOp : FIRRTLOp<"ref.force",[ForceRefTypeConstraint<"dest", "src">]> {

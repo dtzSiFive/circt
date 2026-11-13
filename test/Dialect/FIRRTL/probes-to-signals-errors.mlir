@@ -50,3 +50,17 @@ firrtl.circuit "LayerProbe" {
     }
   }
 }
+
+// -----
+
+// A probe of colored hardware is a layer-colored probe too, even though its
+// layer is not written in the probe's parameter.
+firrtl.circuit "ColoredData" {
+  firrtl.layer @Layer bind {}
+  // expected-error @below {{layer-colored probes not supported, cannot convert type}}
+  firrtl.module @ColoredData(out %p: !firrtl.probe<colored<uint<1>, @Layer>>) {
+    %w = firrtl.wire : !firrtl.colored<uint<1>, @Layer>
+    %w_p = firrtl.ref.send %w : !firrtl.colored<uint<1>, @Layer>
+    firrtl.ref.define %p, %w_p : !firrtl.probe<colored<uint<1>, @Layer>>
+  }
+}

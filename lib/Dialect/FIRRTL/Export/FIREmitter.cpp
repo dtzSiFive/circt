@@ -2071,11 +2071,21 @@ void Emitter::emitType(Type type, bool includeConst) {
         ps << "Probe<";
         ps.cbox(2, IndentStyle::Block);
         ps.zerobreak();
-        emitType(type.getType());
-        if (auto layer = type.getLayer()) {
-          ps << ",";
-          ps.space();
-          emitSymbol(type.getLayer());
+        // A probe of data that is otherwise uncolored keeps the layer
+        // spelling the FIRRTL spec defines; otherwise every leaf carries its
+        // own color.
+        auto layer = type.getLayer();
+        if (layer && type.getType().containsColor()) {
+          auto element = withColor(type.getType(), layer);
+          assert(element && "the type verifier keeps the colors comparable");
+          emitType(element);
+        } else {
+          emitType(type.getType());
+          if (layer) {
+            ps << ",";
+            ps.space();
+            emitSymbol(layer);
+          }
         }
         ps << BreakToken(0, -2) << ">";
         ps.end();

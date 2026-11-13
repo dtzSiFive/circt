@@ -458,6 +458,14 @@ def RefImpl : FIRRTLImplType<"Ref",
     and do not represent a circuit element or entity.
 
     Generally read-only (probe), optionally forceable (rwprobe).
+
+    Optionally layer-colored, such as `firrtl.probe<uint<1>, @A>`.  A layer
+    color on the referenced type says the same thing, leaf by leaf:
+    `firrtl.probe<colored<uint<1>, @A>>` is the same type as
+    `firrtl.probe<uint<1>, @A>`.  The type is built with the floor of the
+    leaves, deepened by the layer, in `layer`, and a leaf keeps a color only
+    where it is deeper than that, so each meaning has one type.  A type with
+    no leaf is uncolored, so a probe of one has no layer.
   }];
   let parameters = (ins TypeParameter<"::circt::firrtl::FIRRTLBaseType",
                                       "Type of reference target">:$type,
@@ -484,6 +492,14 @@ def RefImpl : FIRRTLImplType<"Ref",
         return *this;
       return get(getType(), getForceable());
     }
+
+    /// The layer color of this probe: the build condition under which the
+    /// probe exists.  It is the join of the `layer` parameter with the floor
+    /// color of the probed type, so a probe of colored hardware is colored by
+    /// that hardware and the parameter can only restrict it further.  The
+    /// verifier keeps every leaf color comparable with the parameter, so the
+    /// join is always defined.
+    mlir::SymbolRefAttr getColor() const;
   }];
 }
 

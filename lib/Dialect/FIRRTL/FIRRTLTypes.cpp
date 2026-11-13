@@ -826,6 +826,12 @@ bool FIRRTLType::isConst() const {
 
 bool FIRRTLBaseType::isConst() const { return getImpl()->isConst; }
 
+// A probe's color is deliberately not reported here.  This is the color of a
+// value that flows: it spells the `colored<>` syntax and it is what an
+// expression's inferred type joins over its operands.  A probe's color is a
+// property of the reference, asked for through `RefType::getColor`, and
+// resolving a probe does not colour the value that comes out: the ambient
+// layer check on `ref.resolve` is what carries that obligation.
 SymbolRefAttr FIRRTLType::getColor() const {
   return TypeSwitch<FIRRTLType, SymbolRefAttr>(*this)
       .Case<FIRRTLBaseType>([](auto type) { return type.getColor(); })
@@ -1254,6 +1260,20 @@ FIRRTLBaseType firrtl::withColor(FIRRTLBaseType type, SymbolRefAttr color) {
   return type_cast<FIRRTLBaseType>(result);
 }
 
+FIRRTLType firrtl::mapColors(FIRRTLType type,
+                             function_ref<SymbolRefAttr(SymbolRefAttr)> map) {
+  if (!type.containsColor())
+    return type;
+  bool failed = false;
+  return withColorMapped(type, map, /*mapNulls=*/false, &failed);
+}
+
+FIRRTLBaseType
+firrtl::mapColors(FIRRTLBaseType type,
+                  function_ref<SymbolRefAttr(SymbolRefAttr)> map) {
+  return type_cast<FIRRTLBaseType>(mapColors(FIRRTLType(type), map));
+}
+
 /// Visit every leaf of `type` in order.
 // NOLINTBEGIN(misc-no-recursion)
 static void walkLeafColors(FIRRTLType type,
@@ -1340,6 +1360,12 @@ bool firrtl::containsLeaflessEnum(FIRRTLType type) {
   return false;
 }
 // NOLINTEND(misc-no-recursion)
+
+bool firrtl::hasLeaf(FIRRTLType type) {
+  bool anyLeaf = false;
+  walkLeafColors(type, [&](SymbolRefAttr) { anyLeaf = true; });
+  return anyLeaf;
+}
 
 SymbolRefAttr firrtl::getFloorColor(FIRRTLType type) {
   bool first = true;
@@ -1751,6 +1777,16 @@ bool firrtl::areTypesRefCastable(Type dstType, Type srcType) {
                           f(f, destElement.type, srcElement.type, srcIsConst);
                  });
     }
+
+    // A cast may add layer color, exactly as it may add the layer parameter,
+    // but it may not take color away: an uncolored view of colored data would
+    // be readable in builds where the data does not exist.  Losing the layer
+    // parameter is still allowed, because the parameter is a restriction on
+    // the probe and not a claim about the data.
+    if (!isColorAtMost(src.getColor(), dest.getColor()))
+      return false;
+    if (src.isGround() && src.getColor() != dest.getColor())
+      src = src.getColorType(dest.getColor());
 
     // Reset types can be driven by UInt<1>, AsyncReset, or Reset types.
     if (type_isa<ResetType>(dest))
@@ -3130,6 +3166,21 @@ LogicalResult LHSType::verify(function_ref<InFlightDiagnostic()> emitError,
 
 auto RefType::get(FIRRTLBaseType type, bool forceable, SymbolRefAttr layer)
     -> RefType {
+  // `Probe<T, C>` means a probe of T with every leaf deepened by C, so the
+  // layer and the leaf colors are two spellings of one thing.  Keep one type
+  // per meaning: the layer holds the floor of the deepened leaves, and a leaf
+  // keeps a color only where it is deeper than that.  A type with no leaf has
+  // nothing to deepen, so it is uncolored.  Colors with no join are left as
+  // written for the verifier to reject.
+  if (!hasLeaf(type))
+    layer = {};
+  if (type.containsColor())
+    if (auto joined = joinColors(layer, getFloorColor(type))) {
+      layer = *joined;
+      type = mapColors(type, [&](SymbolRefAttr color) {
+        return isColorAtMost(color, layer) ? SymbolRefAttr() : color;
+      });
+    }
   return Base::get(type.getContext(), type, forceable, layer);
 }
 
@@ -3141,7 +3192,33 @@ auto RefType::verify(function_ref<InFlightDiagnostic()> emitErrorFn,
   if (forceable && base.containsConst())
     return emitErrorFn()
            << "forceable reference base type cannot contain const";
+  // The layer parameter and the colors of the probed data are two ways of
+  // saying when the probe exists, and the probe's color is their join.  Keep
+  // every leaf comparable with the parameter so that join is defined, here and
+  // for every projection of this type that a `ref.sub` can produce.
+  if (layer) {
+    SymbolRefAttr incomparable;
+    bool found = false;
+    walkLeafColors(base, [&](SymbolRefAttr leaf) {
+      if (found || joinColors(layer, leaf))
+        return;
+      incomparable = leaf;
+      found = true;
+    });
+    if (found)
+      return emitErrorFn() << "probe layer " << layer
+                           << " is incomparable with the layer color "
+                           << incomparable << " of the probed data";
+  }
   return success();
+}
+
+SymbolRefAttr RefType::getColor() const {
+  // The verifier keeps every leaf color comparable with the layer parameter,
+  // so the join is defined.
+  auto color = joinColors(getLayer(), getFloorColor(getType()));
+  assert(color && "probe layer and probed color must be comparable");
+  return color ? *color : getLayer();
 }
 
 RecursiveTypeProperties RefType::getRecursiveTypeProperties() const {

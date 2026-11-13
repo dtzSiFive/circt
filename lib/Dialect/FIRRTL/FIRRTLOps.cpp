@@ -344,12 +344,15 @@ static LayerSet getAmbientLayersFor(Value value) {
 /// Get the effective layer requirements for the given value.
 /// The effective layers for a value is the union of
 ///   - the ambient layers for the cannonical storage location.
-///   - any explicit layer annotations in the value's type.
+///   - the layer color of the value's type.
+/// A probe's color is the join of its layer parameter and the color of the
+/// data it probes, so probing colored hardware carries the same requirement
+/// that writing the layer on the probe does.
 static LayerSet getLayersFor(Value value) {
   auto result = getAmbientLayersFor(value);
   if (auto type = dyn_cast<RefType>(value.getType()))
-    if (auto layer = type.getLayer())
-      result.insert(type.getLayer());
+    if (auto color = type.getColor())
+      result.insert(color);
   return result;
 }
 
@@ -1804,8 +1807,8 @@ LogicalResult FExtModuleOp::verify() {
   for (auto attr : getPortTypes()) {
     auto type = cast<TypeAttr>(attr).getValue();
     if (auto refType = type_dyn_cast<RefType>(type))
-      if (auto layer = refType.getLayer())
-        referenced.insert(layer);
+      if (auto color = refType.getColor())
+        referenced.insert(color);
   }
 
   return checkLayerCompatibility(getOperation(), referenced, known,
@@ -4938,7 +4941,10 @@ LogicalResult RefDefineOp::verify() {
 
   // This define is only enabled when its ambient layers are active. Check
   // that whenever the destination's layer requirements are met, that this
-  // op is enabled.
+  // op is enabled.  A probe of a type with no leaf has nothing to read, so
+  // it can be defined anywhere.
+  if (!hasLeaf(getDest().getType().getType()))
+    return success();
   auto ambientLayers = getAmbientLayersAt(getOperation());
   auto dstLayers = getLayersFor(getDest());
   SmallVector<SymbolRefAttr> missingLayers;
@@ -7800,8 +7806,12 @@ LogicalResult RWProbeOp::verifyInnerRefs(hw::InnerRefNamespace &ns) {
     mlir::Type fType =
         hw::FieldIdImpl::getFinalTypeByFieldID(type, target.getField());
     // Check.
+    // A probe's type keeps only the colors deeper than its layer, so the
+    // target is compared as the probe it would make under that layer.
     auto baseType = type_dyn_cast<FIRRTLBaseType>(fType);
-    if (!baseType || baseType.getPassiveType() != getType().getType()) {
+    if (!baseType ||
+        RefType::get(baseType.getPassiveType(), getType().getForceable(),
+                     getType().getLayer()) != getType()) {
       auto diag = emitOpError("has type mismatch: target resolves to ")
                   << fType << " instead of expected " << getType().getType();
       diag.attachNote(loc) << "target resolves here";

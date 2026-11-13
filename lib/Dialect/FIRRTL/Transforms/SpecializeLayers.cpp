@@ -270,21 +270,55 @@ struct SpecializeLayers {
     return {SymbolRefAttr::get(newRoot, ArrayRef(newRef).drop_front())};
   }
 
-  /// Specialize a RefType by specializing the layer color. If the RefType is
-  /// colored with a disabled layer, this will return nullptr.
+  /// Specialize the layer colors on the leaves of a base type.  Enabled layers
+  /// are dropped from the leaves that name them and inlined layers are
+  /// renamed.  A leaf colored with a disabled layer is left alone: erasing
+  /// colored hardware is not this pass's job yet, and the leftover color names
+  /// a layer that no longer exists, which the layer-existence verifier
+  /// reports.
+  FIRRTLBaseType specializeBaseType(FIRRTLBaseType type) {
+    if (hasDisabledColor(type))
+      return type;
+    return mapColors(type, [&](SymbolRefAttr color) {
+      return specializeLayerRef(color).getValue();
+    });
+  }
+
+  /// True if any leaf of the type is colored with a disabled layer.
+  bool hasDisabledColor(FIRRTLBaseType type) {
+    if (!type.containsColor())
+      return false;
+    bool disabled = false;
+    mapColors(type, [&](SymbolRefAttr color) {
+      if (!specializeLayerRef(color))
+        disabled = true;
+      return color;
+    });
+    return disabled;
+  }
+
+  /// Specialize a RefType by specializing its color.  A probe's color is the
+  /// join of its layer parameter and the color of the data it probes, so both
+  /// are specialized here.  If the probe is colored with a disabled layer,
+  /// this will return nullptr.
   RefType specializeRefType(RefType refType) {
+    auto base = refType.getType();
+    if (hasDisabledColor(base))
+      return nullptr;
+    base = specializeBaseType(base);
     if (auto oldLayer = refType.getLayer()) {
       if (auto newLayer = specializeLayerRef(oldLayer))
-        return RefType::get(refType.getType(), refType.getForceable(),
-                            newLayer.getValue());
+        return RefType::get(base, refType.getForceable(), newLayer.getValue());
       return nullptr;
     }
-    return refType;
+    return RefType::get(base, refType.getForceable());
   }
 
   Type specializeType(Type type) {
     if (auto refType = dyn_cast<RefType>(type))
       return specializeRefType(refType);
+    if (auto baseType = dyn_cast<FIRRTLBaseType>(type))
+      return specializeBaseType(baseType);
     return type;
   }
 
@@ -412,7 +446,7 @@ struct SpecializeLayers {
   void specializeOp(RefDefineOp refDefine, InsertionPoint &insertionPoint,
                     DenseSet<Attribute> &removedSyms) {
     // If this is connected disabled probes, erase the refdefine op.
-    if (auto layerRef = refDefine.getDest().getType().getLayer())
+    if (auto layerRef = refDefine.getDest().getType().getColor())
       if (!specializeLayerRef(layerRef)) {
         refDefine->erase();
         return;
@@ -450,7 +484,11 @@ struct SpecializeLayers {
               [&](auto op) { specializeOp(op, insertionPoint, removedSyms); })
           .Default([&](Operation *op) {
             // By default all operations should be inlined from an enabled
-            // layer.
+            // layer.  A layer being enabled or inlined also renames the colors
+            // that name it, wherever they appear.
+            for (auto result : op->getResults())
+              if (auto newType = specializeType(result.getType()))
+                result.setType(newType);
             insertionPoint.moveOpBefore(op);
           });
     }

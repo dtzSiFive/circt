@@ -57,6 +57,36 @@ circuit Test:
     invalidate vec
     invalidate vec2
 
+  ; A probe of colored data is a colored probe, the same type as a probe with
+  ; the color in its layer.  It is emitted in the spec's layer spelling when
+  ; the data is otherwise uncolored, and with colors on the leaves otherwise.
+  ; CHECK-LABEL: firrtl.module private @Probes
+  ; CHECK-SAME: out %p: !firrtl.probe<uint<8>, @DV>
+  ; CHECK-SAME: out %q: !firrtl.probe<uint<8>, @DV>
+  ; CHECK-SAME: out %r: !firrtl.probe<bundle<a: uint<8>, b: colored<uint<8>, @DV::@Trace>>, @DV>
+  ; CHECK-SAME: out %s: !firrtl.probe<bundle<a: uint<8>, b: uint<8>>, @DV>
+  ; FIR: output p : Probe<UInt<8>, DV>
+  ; FIR: output q : Probe<UInt<8>, DV>
+  ; FIR: output r : Probe<{ a : UInt<8> color DV, b : UInt<8> color DV.Trace }>
+  ; FIR: output s : Probe<{ a : UInt<8>, b : UInt<8> }, DV>
+  module Probes:
+    output p : Probe<UInt<8> color DV>
+    output q : Probe<UInt<8>, DV>
+    output r : Probe<{ a : UInt<8> color DV, b : UInt<8> color DV.Trace }>
+    output s : Probe<{ a : UInt<8>, b : UInt<8> color DV }, DV>
+    wire w : UInt<8> color DV
+    invalidate w
+    ; CHECK: firrtl.ref.send %w : !firrtl.colored<uint<8>, @DV>
+    define p = probe(w)
+    define q = probe(w)
+    wire x : { a : UInt<8> color DV, b : UInt<8> color DV.Trace }
+    invalidate x
+    define r = probe(x)
+    layerblock DV :
+      wire y : { a : UInt<8>, b : UInt<8> }
+      invalidate y
+      define s = probe(y)
+
   ; A source wider than a colored sink is truncated as what it is, and gains
   ; the color at the connect.
   ; CHECK-LABEL: firrtl.module private @Truncate
