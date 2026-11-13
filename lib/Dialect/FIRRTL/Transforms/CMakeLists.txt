@@ -4,6 +4,7 @@ add_circt_dialect_library(CIRCTFIRRTLTransforms
   PopulateInstanceChoiceSymbols.cpp
   AssignOutputDirs.cpp
   BlackBoxReader.cpp
+  CheckColorPreservation.cpp
   CheckCombLoops.cpp
   CheckLayers.cpp
   CheckRecursiveInstantiation.cpp

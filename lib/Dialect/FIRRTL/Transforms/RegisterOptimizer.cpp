@@ -98,7 +98,10 @@ void RegisterOptimizerPass::checkReg(mlir::DominanceInfo &dom,
     // rematerialized.  Derived constants are piped through wires.
 
     if (cstOp) {
-      // Simple constants we can move safely
+      // Simple constants we can move safely, as long as the constant carries
+      // the register's layer color: a value may gain colors, never lose them.
+      if (!preservesColors(reg.getResult().getType(), cstOp.getType()))
+        return;
       auto *fmodb = con->getParentOfType<FModuleOp>().getBodyBlock();
       cstOp->moveBefore(fmodb, fmodb->begin());
       reg.getResult().replaceAllUsesWith(cstOp.getResult());
@@ -113,7 +116,10 @@ void RegisterOptimizerPass::checkReg(mlir::DominanceInfo &dom,
           break;
         }
       }
-      if (dominatesAll) {
+      // A derived constant cannot be rematerialized under the register's
+      // color, so a color-losing forward is blocked here.
+      if (dominatesAll &&
+          preservesColors(reg.getResult().getType(), con.getSrc().getType())) {
         // Dominance is fine, just replace the op.
         reg.getResult().replaceAllUsesWith(con.getSrc());
         toErase.push_back(con);

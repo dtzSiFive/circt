@@ -722,6 +722,22 @@ def VBToBV : Pass<"firrtl-vb-to-bv", "firrtl::CircuitOp"> {
   }];
 }
 
+def CheckColorPreservation : Pass<"firrtl-check-color-preservation",
+                                  "firrtl::FModuleOp"> {
+  let summary = "Run canonicalization and check that no fold drops a color";
+  let description = [{
+    Run the canonicalization patterns over a module with a listener that
+    enforces the gain-only law on every replacement: a value may gain layer
+    colors, never lose them.
+
+    This is an auditing tool, not a pipeline pass.  A color-losing fold is
+    silent -- it breaks no verifier, because an uncolored source is legal
+    wherever a colored one was -- so the only place to catch one is where the
+    replacement happens.  The pass emits an error at every replacement that
+    drops a color and fails.
+  }];
+}
+
 def DropConst : Pass<"firrtl-drop-const", "firrtl::CircuitOp"> {
   let summary = "Drop 'const' modifier from types";
   let description = [{

@@ -359,6 +359,40 @@ parseFormatString(mlir::OpBuilder &builder, mlir::Location loc,
 PathOp createPathRef(Operation *op, hw::HierPathOp nla,
                      mlir::ImplicitLocOpBuilder &builderOM);
 
+//===----------------------------------------------------------------------===//
+// Layer color preservation
+//===----------------------------------------------------------------------===//
+
+/// A rewrite listener that enforces the gain-only law across a replacement: a
+/// value may gain layer colors, never lose them.
+///
+/// This exists because a color-losing rewrite is SILENT.  Replacing a
+/// `@Debug`-colored value with an uncolored constant does not fail any
+/// verifier: the connect check only requires the sink to be at least as
+/// colored as the source, so an uncolored source is legal everywhere the
+/// colored one was.  The result is hardware that the user declared to exist
+/// only under a layer surviving into builds where that layer is disabled.
+/// Nothing else in the compiler is positioned to notice, so the check lives
+/// where replacements happen.
+///
+/// Attach it to a rewriter or to a `GreedyRewriteConfig` to check every
+/// `replaceOp` a pass performs, folds included: the greedy driver materializes
+/// a folded constant at the folded op's own result type and replaces through
+/// the rewriter, so both halves of the fold path are covered.
+class ColorPreservationListener : public mlir::RewriterBase::Listener {
+public:
+  void notifyOperationReplaced(Operation *op, ValueRange replacement) override;
+  void notifyOperationReplaced(Operation *op, Operation *newOp) override;
+
+  /// True when a replacement dropped a layer color.
+  bool sawColorLoss() const { return colorLoss; }
+
+private:
+  void check(Operation *op, ValueRange replacement);
+
+  bool colorLoss = false;
+};
+
 } // namespace firrtl
 } // namespace circt
 

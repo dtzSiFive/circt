@@ -142,6 +142,16 @@ static OpTy replaceOpWithNewOpAndCopyName(PatternRewriter &rewriter,
   return newOp;
 }
 
+/// Return true if handing `replacement` back in place of `result` obeys the
+/// gain-only law.  A fold that returns an operand can only ever return a value
+/// that is LESS colored than the result, because an expression's color is the
+/// join of its operands' colors; dropping that color is silent, since an
+/// uncolored source is legal wherever a colored one was.  So every fold that
+/// forwards an operand has to ask.
+static bool keepsColors(Value result, Value replacement) {
+  return preservesColors(result.getType(), replacement.getType());
+}
+
 /// Return true if the name is droppable. Note that this is different from
 /// `isUselessName` because non-useless names may be also droppable.
 bool circt::firrtl::hasDroppableName(Operation *op) {
@@ -621,15 +631,20 @@ void OrPrimOp::getCanonicalizationPatterns(RewritePatternSet &results,
 
 OpFoldResult XorPrimOp::fold(FoldAdaptor adaptor) {
   /// xor(x, 0) -> x
+  //
+  // Type equivalence here is anonymous, and anonymous equivalence is
+  // color-blind, so the color has to be asked about separately.
   if (auto rhsCst = getConstant(adaptor.getRhs()))
     if (rhsCst->isZero() &&
-        firrtl::areAnonymousTypesEquivalent(getLhs().getType(), getType()))
+        firrtl::areAnonymousTypesEquivalent(getLhs().getType(), getType()) &&
+        keepsColors(getResult(), getLhs()))
       return getLhs();
 
   /// xor(x, 0) -> x
   if (auto lhsCst = getConstant(adaptor.getLhs()))
     if (lhsCst->isZero() &&
-        firrtl::areAnonymousTypesEquivalent(getRhs().getType(), getType()))
+        firrtl::areAnonymousTypesEquivalent(getRhs().getType(), getType()) &&
+        keepsColors(getResult(), getRhs()))
       return getRhs();
 
   /// xor(x, x) -> 0
@@ -1824,6 +1839,10 @@ struct BitsOfCat : public mlir::OpRewritePattern<BitsPrimOp> {
         return failure();
       if (bitPos < operandWidth) {
         if (bitPos + resultWidth <= operandWidth) {
+          // The cat's result carries the join of every operand's color, so
+          // narrowing to one operand can drop the colors of the others.
+          if (!keepsColors(bits.getResult(), operand))
+            return failure();
           auto newBits = rewriter.createOrFold<BitsPrimOp>(
               bits.getLoc(), operand, bitPos + resultWidth - 1, bitPos);
           replaceOpAndCopyName(rewriter, bits, newBits);
@@ -1946,8 +1965,10 @@ public:
           type_cast<FIRRTLBaseType>(input.getType()).getBitWidthOrSentinel();
       if (inputWidth < 0 || width == inputWidth)
         return input;
-      return PadPrimOp::create(rewriter, mux.getLoc(), mux.getType(), input,
-                               width)
+      // Let the pad infer its type: it keeps the input's own color, where
+      // spelling the mux's type would make the pad claim a color its input
+      // does not have.
+      return PadPrimOp::create(rewriter, mux.getLoc(), input, width)
           .getResult();
     };
 
@@ -2232,14 +2253,20 @@ void SubaccessOp::getCanonicalizationPatterns(RewritePatternSet &results,
 }
 
 OpFoldResult MultibitMuxOp::fold(FoldAdaptor adaptor) {
+  // The result carries the color of the index as well as of the inputs, so
+  // forwarding an input can drop the index's color.
   // If there is only one input, just return it.
-  if (adaptor.getInputs().size() == 1)
+  if (adaptor.getInputs().size() == 1 &&
+      keepsColors(getResult(), getOperand(1)))
     return getOperand(1);
 
   if (auto constIndex = getConstant(adaptor.getIndex())) {
     auto index = constIndex->getZExtValue();
-    if (index < getInputs().size())
-      return getInputs()[getInputs().size() - 1 - index];
+    if (index < getInputs().size()) {
+      auto input = getInputs()[getInputs().size() - 1 - index];
+      if (keepsColors(getResult(), input))
+        return input;
+    }
   }
 
   return {};
@@ -2250,9 +2277,10 @@ LogicalResult MultibitMuxOp::canonicalize(MultibitMuxOp op,
   // If all operands are equal, just canonicalize to it. We can add this
   // canonicalization as a folder but it costly to look through all inputs so it
   // is added here.
-  if (llvm::all_of(op.getInputs().drop_front(), [&](auto input) {
-        return input == op.getInputs().front();
-      })) {
+  if (llvm::all_of(
+          op.getInputs().drop_front(),
+          [&](auto input) { return input == op.getInputs().front(); }) &&
+      keepsColors(op.getResult(), op.getInputs().front())) {
     replaceOpAndCopyName(rewriter, op, op.getInputs().front());
     return success();
   }
@@ -2381,9 +2409,15 @@ static LogicalResult canonicalizeSingleSetConnect(MatchingConnectOp op,
         return failure();
   }
 
+  // A declaration's layer color is written by the user, never inferred, so
+  // forwarding a less colored value through the declaration would discard what
+  // the user declared.
+  auto replacement = op.getSrc();
+  if (!keepsColors(connectedDecl->getResult(0), replacement))
+    return failure();
+
   // Ok, we know we are doing the transformation.
 
-  auto replacement = op.getSrc();
   // This will be replaced with the constant source.  First, make sure the
   // constant dominates all users.
   if (srcValueOp && srcValueOp != &declBlock->front())
@@ -2662,6 +2696,21 @@ struct AggOneShot : public mlir::RewritePattern {
     // If not passive, cannot matchingconnect.
     if (!type_cast<FIRRTLBaseType>(destType).isPassive())
       return failure();
+
+    // Each write is legal by gain, so a field may be driven by a less colored
+    // value.  Aggregating the writes would make that value claim the field's
+    // color, which the aggregate constructor does not permit.
+    if (type_cast<FIRRTLType>(destType).containsColor()) {
+      if (auto bundle = type_dyn_cast<BundleType>(destType)) {
+        for (auto [element, value] : llvm::zip(bundle, values))
+          if (element.type != value.getType())
+            return failure();
+      } else if (auto vector = type_dyn_cast<FVectorType>(destType)) {
+        for (auto value : values)
+          if (vector.getElementType() != value.getType())
+            return failure();
+      }
+    }
 
     Value newVal = type_isa<BundleType>(destType)
                        ? rewriter.createOrFold<BundleCreateOp>(op->getLoc(),
@@ -3370,11 +3419,14 @@ struct FoldUnusedBits : public mlir::OpRewritePattern<MemOp> {
     }
 
     // Create the new op with the new port types.
-    auto newType = IntType::get(mem->getContext(), type.isSigned(), newWidth);
+    auto newType = IntType::get(mem->getContext(), type.isSigned(), newWidth,
+                                /*isConst=*/false, type.getColor());
     SmallVector<Type> portTypes;
     for (auto [i, port] : llvm::enumerate(mem.getResults())) {
-      portTypes.push_back(
-          MemOp::getTypeForPort(mem.getDepth(), newType, mem.getPortKind(i)));
+      // The mask's width, and so its color, is spelled the way the verifier
+      // spells it: a ground data type keeps the memory's own mask width.
+      portTypes.push_back(MemOp::getTypeForPort(
+          mem.getDepth(), newType, mem.getPortKind(i), mem.getMaskBits()));
     }
     auto newMem = rewriter.replaceOpWithNewOp<MemOp>(
         mem, portTypes, mem.getReadLatency(), mem.getWriteLatency(),

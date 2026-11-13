@@ -1283,3 +1283,41 @@ circt::firrtl::InstanceChoiceMacroTable::getMacro(StringAttr optionName,
     return {};
   return it->second;
 }
+
+//===----------------------------------------------------------------------===//
+// Layer color preservation
+//===----------------------------------------------------------------------===//
+
+void ColorPreservationListener::check(Operation *op, ValueRange replacement) {
+  // An uncolored op has no color to lose, and this is the common case.
+  if (llvm::none_of(op->getResultTypes(), [](Type type) {
+        auto firrtlType = dyn_cast<FIRRTLType>(type);
+        return firrtlType && firrtlType.containsColor();
+      }))
+    return;
+
+  if (replacement.size() != op->getNumResults())
+    return;
+
+  for (auto [result, newValue] : llvm::zip(op->getResults(), replacement)) {
+    if (preservesColors(result.getType(), newValue.getType()))
+      continue;
+    colorLoss = true;
+    auto diag = op->emitError()
+                << "replacement drops a layer color: a value of type "
+                << result.getType() << " is replaced by one of type "
+                << newValue.getType();
+    if (auto *newOp = newValue.getDefiningOp())
+      diag.attachNote(newOp->getLoc()) << "replacement defined here";
+  }
+}
+
+void ColorPreservationListener::notifyOperationReplaced(
+    Operation *op, ValueRange replacement) {
+  check(op, replacement);
+}
+
+void ColorPreservationListener::notifyOperationReplaced(Operation *op,
+                                                        Operation *newOp) {
+  check(op, newOp->getResults());
+}

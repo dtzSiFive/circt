@@ -45,6 +45,23 @@ def NullAttr : Constraint<CPred<"!$0">>;
 // Constraint that enforces equal types
 def EqualTypes : Constraint<CPred<"areAnonymousTypesEquivalent($0.getType(), $1.getType())">>;
 
+// Rewriting $0 out of an expression keeps its layer color only when $1 already
+// carries that color.  Type equivalence above is anonymous, and anonymous
+// equivalence is color-blind, so a pattern that drops an operand has to ask
+// separately: a value may gain colors, never lose them.
+def ColorAtMost : Constraint<CPred<
+  "isColorAtMost(getColor($0.getType()), getColor($1.getType()))">>;
+
+// $0 carries no layer color, so rewriting it away loses nothing.
+def Uncolored : Constraint<CPred<"!getColor($0.getType())">>;
+
+// $0 and $1 carry the same layer color.  A connect may cross colors, because
+// gain-only permits an uncolored source to drive a colored sink, but a MATCHING
+// connect may not: its operands must be anonymously equivalent, and anonymous
+// equivalence compares colors.
+def SameColor : Constraint<CPred<
+  "getColor($0.getType()) == getColor($1.getType())">>;
+
 // Constraint that enforces equal type sizes
 def EqualIntSize : Constraint<CPred<"type_cast<IntType>($0.getType()).getWidth() == type_cast<IntType>($1.getType()).getWidth()">>;
 
@@ -77,11 +94,16 @@ def UIntTypes : Constraint<CPred<"type_isa<UIntType>($0.getType())">>;
 // Constraint that enforces types mismatches
 def mismatchTypes : Constraint<CPred<"!areAnonymousTypesEquivalent($0.getType(), $1.getType())">>;
 
-// Constraint that enforces types mismatches, ignoring const qualifiers
+// Constraint that enforces types mismatches, ignoring const qualifiers and
+// layer colors.  This gates width extension, and a color is not a width: a
+// color-only mismatch would make the extension patterns insert a pad that
+// immediately folds away, and the pair would not converge.
 def mismatchTypesIgnoringConst : Constraint<CPred<[{
   !areAnonymousTypesEquivalent(
-    type_cast<FIRRTLBaseType>($0.getType()).getAllConstDroppedType(),
-    type_cast<FIRRTLBaseType>($1.getType()).getAllConstDroppedType())
+    type_cast<FIRRTLBaseType>($0.getType())
+        .getAllConstDroppedType().getAllColorDroppedType(),
+    type_cast<FIRRTLBaseType>($1.getType())
+        .getAllConstDroppedType().getAllColorDroppedType())
   }]>>;
 
 // Constraint that enforces types of known width
@@ -216,7 +238,8 @@ def ConnectExtension : Pat<
   (ConnectOp $dst, $src),
   (MatchingConnectOp $dst, (PadPrimOp $src,
     (NativeCodeCall<"type_cast<FIRRTLBaseType>($0.getType()).getBitWidthOrSentinel()"> $dst))),
-  [(IntType $dst), (IntType $src), (KnownWidth $dst), (KnownWidth $src), (mismatchTypes $src, $dst)]>;
+  [(IntType $dst), (IntType $src), (KnownWidth $dst), (KnownWidth $src),
+   (mismatchTypes $src, $dst), (SameColor $dst, $src)]>;
 
 def LimitConstant32 : NativeCodeCall<
   "$_builder.getI32IntegerAttr($0.getValue().getLimitedValue(1ULL << 31))">;
@@ -226,15 +249,15 @@ def TypeWidth32 : NativeCodeCall<
 
 // dshl(a, const) -> shl(a, const)
 def DShlOfConstant : Pat<
-  (DShlPrimOp:$old $x, (ConstantOp $cst)),
+  (DShlPrimOp:$old $x, (ConstantOp:$amount $cst)),
   (PadPrimOp (MoveNameHint $old, (ShlPrimOp $x, (LimitConstant32 $cst))), (TypeWidth32 $old)),
-  [(KnownWidth $x)]>;
+  [(KnownWidth $x), (ColorAtMost $amount, $x)]>;
 
 // dshr(a, const) -> shr(a, const)
 def DShrOfConstant : Pat<
-  (DShrPrimOp:$old $x, (ConstantOp $cst)),
+  (DShrPrimOp:$old $x, (ConstantOp:$amount $cst)),
   (PadPrimOp (MoveNameHint $old, (ShrPrimOp $x, (LimitConstant32 $cst))), (TypeWidth32 $old)),
-  [(KnownWidth $x)]>;
+  [(KnownWidth $x), (ColorAtMost $amount, $x)]>;
 
 ////////////////////////////////////////////////////////////////////////////////
 // Extend arguments to make types match
@@ -290,7 +313,7 @@ def moveConstXor : Pat <
 def AddOfZero : Pat <
   (AddPrimOp:$old $x, (ConstantOp:$zcst $_)),
   (PadPrimOp $x, (TypeWidth32 $old)),
-  [(KnownWidth $x), (ZeroConstantOp $zcst)]>;
+  [(KnownWidth $x), (ZeroConstantOp $zcst), (ColorAtMost $zcst, $x)]>;
 
 // add(a, a) -> a << 2
 def AddOfSelf : Pat <
@@ -308,19 +331,21 @@ def AddOfPad : Pat <
 def SubOfZero : Pat <
   (SubPrimOp:$old $x, (ConstantOp:$zcst $cst)),
   (MoveNameHint $old, (PadPrimOp $x, (TypeWidth32 $old))),
-  [(KnownWidth $x), (ZeroConstantOp $zcst)]>;
+  [(KnownWidth $x), (ZeroConstantOp $zcst), (ColorAtMost $zcst, $x)]>;
 
 // sub(0, a) -> -a
 def SubFromZeroSigned : Pat <
   (SubPrimOp:$old (ConstantOp:$zcst $cst), $x),
   (PadPrimOp (MoveNameHint $old, (NegPrimOp $x)), (TypeWidth32 $old)),
-  [(KnownWidth $x), (ZeroConstantOp $zcst), (SIntType $x)]>;
+  [(KnownWidth $x), (ZeroConstantOp $zcst), (SIntType $x),
+   (ColorAtMost $zcst, $x)]>;
 
 //sub(0, a) -> -a
 def SubFromZeroUnsigned : Pat <
   (SubPrimOp:$old (ConstantOp:$zcst $cst), $x),
   (AsUIntPrimOp (PadPrimOp (MoveNameHint $old, (NegPrimOp $x)), (TypeWidth32 $old))),
-  [(KnownWidth $x), (ZeroConstantOp $zcst), (UIntType $x)]>;
+  [(KnownWidth $x), (ZeroConstantOp $zcst), (UIntType $x),
+   (ColorAtMost $zcst, $x)]>;
 
 //sub(a,a) -> 0
 def SubOfSelf : Pat <
@@ -354,7 +379,8 @@ def AndOfZero : Pat <
 def AndOfAllOne : Pat <
   (AndPrimOp:$old $x, (ConstantOp:$ocst $cst)),
   (MoveNameHint $old, (AsUIntPrimOp (PadPrimOp $x, (TypeWidth32 $old)))),
-  [(KnownWidth $x), (EqualTypes $x, $ocst), (AllOneConstantOp $ocst)]>;
+  [(KnownWidth $x), (EqualTypes $x, $ocst), (AllOneConstantOp $ocst),
+   (ColorAtMost $ocst, $x)]>;
 
 /// and(x,x) -> x, fold can't handle all cases
 def AndOfSelf : Pat <
@@ -384,7 +410,7 @@ def AndOfAsSIntR : Pat<
 def OrOfZero : Pat <
   (OrPrimOp:$old $x, (ConstantOp:$zcst $cst)),
   (MoveNameHint $old, (AsUIntPrimOp (PadPrimOp $x, (TypeWidth32 $old)))),
-  [(KnownWidth $x), (ZeroConstantOp $zcst)]>;
+  [(KnownWidth $x), (ZeroConstantOp $zcst), (ColorAtMost $zcst, $x)]>;
 
 // or(x, -1) -> -1, fold can't handle all cases
 def OrOfAllOne : Pat <
@@ -416,7 +442,7 @@ def OrOrr : Pat <
 def XorOfZero : Pat <
   (XorPrimOp:$old $x, (ConstantOp:$zcst $_)),
   (MoveNameHint $old, (AsUIntPrimOp (PadPrimOp $x, (TypeWidth32 $old)))),
-  [(KnownWidth $x), (ZeroConstantOp $zcst)]>;
+  [(KnownWidth $x), (ZeroConstantOp $zcst), (ColorAtMost $zcst, $x)]>;
 
 /// xor(x,x) -> 0, fold can't handle all cases
 def XorOfSelf : Pat <
@@ -566,16 +592,17 @@ def IndexInBound : Constraint<CPred<"cast<IntegerAttr>($0).getAPSInt().getExtVal
 
 // subaccess a, cst -> subindex a, cst
 def SubaccessOfConstant : Pat<
-  (SubaccessOp:$old $array, (ConstantOp $cst)),
+  (SubaccessOp:$old $array, (ConstantOp:$index $cst)),
   (MoveNameHint $old, (SubindexOp $array, (NativeCodeCall<"$_builder.getI32IntegerAttr(cast<IntegerAttr>($0).getAPSInt().getExtValue())"> $cst))),
-  [(IndexInBound $cst, $array)]>;
+  [(IndexInBound $cst, $array), (Uncolored $index)]>;
 
 // mux(cond, 0, 1) -> ~cond
 def MuxNot : Pat<
   (MuxPrimOp:$old $cond, (ConstantOp:$zcst $_), (ConstantOp:$ocst $_)),
   (MoveNameHint $old, (NotPrimOp $cond)), [
     (EqualTypes $cond, $zcst), (EqualTypes $cond, $ocst),
-    (ZeroConstantOp $zcst) , (OneConstantOp $ocst)
+    (ZeroConstantOp $zcst) , (OneConstantOp $ocst),
+    (ColorAtMost $zcst, $cond), (ColorAtMost $ocst, $cond)
   ]>;
 
 // mux(cond1, t, mux(cond2, t ,f)) -> mux(or(cond1, cond2), t, f)
@@ -606,13 +633,13 @@ def NarrowMuxRHS : Pat <
 def MuxEQOperands : Pat<
   (MuxPrimOp (EQPrimOp $a, $b), $a, $b),
   (replaceWithValue $b),
-  [(EqualTypes $a, $b), (KnownWidth $a)]>;
+  [(EqualTypes $a, $b), (KnownWidth $a), (ColorAtMost $a, $b)]>;
 
 // mux(eq(b, a), a, b) -> b
 def MuxEQOperandsSwapped : Pat<
   (MuxPrimOp (EQPrimOp $b, $a), $a, $b),
   (replaceWithValue $b),
-  [(EqualTypes $a, $b), (KnownWidth $a)]>;
+  [(EqualTypes $a, $b), (KnownWidth $a), (ColorAtMost $a, $b)]>;
 
 // mux(neq(a, b), x, y) -> mux(eq(a, b), y, x)
 def MuxNEQ : Pat<
@@ -628,7 +655,7 @@ def MuxPadSel : Pat<
       (NativeCodeCall<"getIntZerosAttr($_builder.getType<UIntType>(1))">),
       (returnType "$_builder.getType<UIntType>(1)")),
     $a, $b)),
-  [(IntTypeWidthLTX<1> $cond)]>;
+  [(IntTypeWidthLTX<1> $cond), (Uncolored $cond)]>;
 
 // mux2(cond : u0, a, b) -> mux2(0 : u1, a, b)
 def Mux2PadSel : Pat<
@@ -638,7 +665,7 @@ def Mux2PadSel : Pat<
       (NativeCodeCall<"getIntZerosAttr($_builder.getType<UIntType>(1))">),
       (returnType "$_builder.getType<UIntType>(1)")),
     $a, $b)),
-  [(IntTypeWidthLTX<1> $cond)]>;
+  [(IntTypeWidthLTX<1> $cond), (Uncolored $cond)]>;
 
 // mux4(cond : u0/u1, a, b) -> mux4(pad(cond -> u2), a, b)
 def Mux4PadSel : Pat<

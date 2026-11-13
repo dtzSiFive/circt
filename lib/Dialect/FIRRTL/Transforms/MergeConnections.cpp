@@ -137,6 +137,12 @@ bool MergeConnection::peelConnect(MatchingConnectOp connect) {
   if (!parentBaseTy || !parentBaseTy.isPassive())
     return false;
 
+  // A field may legally be driven by a less colored value, but an aggregate
+  // constructor requires each operand to carry its field's color exactly, so
+  // merging would make a driver claim a color it does not have.
+  if (parentBaseTy.containsColor())
+    return false;
+
   changed = true;
 
   auto getMergedValue = [&](auto aggregateType) {

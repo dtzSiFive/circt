@@ -346,10 +346,18 @@ void IMDeadCodeElimPass::forwardConstantOutputPort(FModuleOp module) {
       auto result = instance.getResult(index);
       assert(ports[index].isOutput() && "must be an output port");
 
-      // Replace the port with the constant or invalid value.
+      // Replace the port with the constant or invalid value.  The constant is
+      // built at the port's own type so that a colored port is replaced by a
+      // constant of the same color: an always-present constant may claim a
+      // color, and dropping it would let the value escape its layer.
       Value replacement;
       if (constant)
-        replacement = ConstantOp::create(builder, *constant);
+        replacement = ConstantOp::create(
+            builder,
+            Type(IntType::get(builder.getContext(), constant->isSigned(),
+                              constant->getBitWidth(), /*isConst=*/false,
+                              getColor(result.getType()))),
+            *constant);
       else
         replacement = InvalidValueOp::create(builder, result.getType());
       result.replaceAllUsesWith(replacement);

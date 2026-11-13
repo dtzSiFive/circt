@@ -985,10 +985,13 @@ LogicalResult InferResetsPass::updateReset(ResetNetwork net, ResetKind kind) {
 /// Update the type of a single field within a type.
 static FIRRTLBaseType updateType(FIRRTLBaseType oldType, unsigned fieldID,
                                  FIRRTLBaseType fieldType) {
-  // If this is a ground type, simply replace it, preserving constness.
+  // If this is a ground type, simply replace it, preserving constness and the
+  // layer color: inferring the kind of a reset does not change the builds it
+  // exists in.
   if (oldType.isGround()) {
     assert(fieldID == 0);
-    return fieldType.getConstType(oldType.isConst());
+    return fieldType.getConstType(oldType.isConst())
+        .getColorType(oldType.getAnonymousType().getColor());
   }
 
   // If this is a bundle type, update the corresponding field.

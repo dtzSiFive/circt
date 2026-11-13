@@ -58,6 +58,12 @@ struct FlattenMemoryPass
       if (type_isa<UIntType>(memOp.getDataType()))
         return;
 
+      // Flattening packs every leaf into one word, and a word has one layer
+      // color, so packing colored data would put it in a memory that exists
+      // in builds where the data does not.  Leave colored memories alone.
+      if (memOp.getDataType().containsColor())
+        return;
+
       // Cannot flatten a memory if it has debug ports, because debug port
       // implies a memtap and we cannot transform the datatype for a memory that
       // is tapped.
