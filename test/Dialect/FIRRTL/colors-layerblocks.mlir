@@ -45,6 +45,11 @@ firrtl.circuit "Test" {
       // CHECK: firrtl.connect %c_in, %v
       firrtl.connect %c_in, %v : !firrtl.uint<8>, !firrtl.colored<uint<8>, @DV>
 
+      // A layerblock is a condition colored with its layer, so it may drive
+      // a destination declared outside it that is colored at least that.
+      // CHECK: firrtl.connect %sink, %w
+      firrtl.connect %sink, %w : !firrtl.colored<uint<8>, @DV>, !firrtl.uint<8>
+
       // A colored index selects among elements declared in the layerblock.
       %i = firrtl.wire : !firrtl.colored<uint<2>, @DV>
       %vec = firrtl.wire : !firrtl.vector<uint<8>, 4>

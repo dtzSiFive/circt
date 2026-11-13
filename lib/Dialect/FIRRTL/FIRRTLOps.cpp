@@ -8003,6 +8003,14 @@ LogicalResult LayerBlockOp::verify() {
           if (isAncestorOfValueOwner(getOperation(), dest))
             return WalkResult::advance();
 
+          // A layerblock is a condition colored with its layer, so it may
+          // drive a destination colored at least that, wherever it is
+          // declared.
+          if (auto type =
+                  type_dyn_cast<FIRRTLBaseType>(connect.getDest().getType()))
+            if (isColorAtMost(layerName, getFloorColor(type)))
+              return WalkResult::advance();
+
           auto diag =
               connect.emitOpError()
               << "connects to a destination which is defined outside its "

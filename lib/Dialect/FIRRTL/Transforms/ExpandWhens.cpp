@@ -403,6 +403,68 @@ public:
 
   void processWhenOp(WhenOp whenOp, Value outerCondition);
 
+  /// A layerblock may drive a sink declared outside it when the sink is
+  /// colored at least the layerblock's layer.  A later connect to that sink
+  /// from outside the layerblock is merged with this one, and the value this
+  /// one drives is not in scope there.  So the drive leaves the layerblock
+  /// through a wire declared before it, and the sink is driven from that
+  /// wire.  Returns true if anything was rewritten.
+  bool exportLayerBlockDrivers(LayerBlockOp layerBlock) {
+    bool changed = false;
+    for (auto &[dest, connect] : driverMap.getLastScope()) {
+      if (!connect || !isLastConnect(connect) ||
+          !layerBlock->isProperAncestor(connect))
+        continue;
+      // Only a sink declared outside the layerblock needs this.
+      auto *decl = dest.getValue().getDefiningOp();
+      if (decl && layerBlock->isAncestor(decl))
+        continue;
+
+      // The path from the declaration to the field driven may have been
+      // spelled inside the layerblock.  It reads nothing declared there.
+      auto destValue = getDestinationValue(connect);
+      SmallVector<Operation *, 4> path;
+      Operation *other = nullptr;
+      for (auto *op = destValue.getDefiningOp();
+           op && layerBlock->isAncestor(op);
+           op = op->getOperand(0).getDefiningOp()) {
+        if (!isa<SubfieldOp, SubindexOp>(op)) {
+          other = op;
+          break;
+        }
+        path.push_back(op);
+      }
+      if (other)
+        continue;
+      for (auto *op : llvm::reverse(path))
+        op->moveBefore(layerBlock);
+
+      OpBuilder after(layerBlock->getBlock(),
+                      std::next(layerBlock->getIterator()));
+      changed = true;
+
+      // An invalid value is not hardware of the layer.  Driving the sink with
+      // one from outside keeps it recognizable to a later merge.
+      if (auto source = getConnectedValue(connect); isInvalidValue(source)) {
+        auto invalid =
+            InvalidValueOp::create(after, connect->getLoc(), source.getType());
+        auto *outside =
+            ConnectOp::create(after, connect->getLoc(), destValue, invalid)
+                .getOperation();
+        connect->erase();
+        connect = outside;
+        continue;
+      }
+
+      OpBuilder before(layerBlock);
+      auto wire = WireOp::create(before, connect->getLoc(), destValue.getType())
+                      .getResult();
+      connect->setOperand(0, wire);
+      connect = ConnectOp::create(after, connect->getLoc(), destValue, wire);
+    }
+    return changed;
+  }
+
   /// Combine the connect statements from each side of the block. There are 5
   /// cases to consider. If all are set, last connect semantics dictate that it
   /// is actually the third case.
@@ -727,6 +789,7 @@ void WhenOpVisitor::visitStmt(LayerBlockOp layerBlockOp) {
   llvm::SaveAndRestore savedLTLClockOps(createdLTLClockOps);
 
   process(*layerBlockOp.getBody());
+  exportLayerBlockDrivers(layerBlockOp);
 }
 
 void WhenOpVisitor::visitStmt(RefForceOp op) {
@@ -880,6 +943,7 @@ void ModuleVisitor::visitStmt(LayerBlockOp layerBlockOp) {
   for (auto &op : llvm::make_early_inc_range(*layerBlockOp.getBody())) {
     dispatchVisitor(&op);
   }
+  anythingChanged |= exportLayerBlockDrivers(layerBlockOp);
 }
 
 /// Perform initialization checking.  This uses the built up state from

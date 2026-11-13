@@ -593,6 +593,22 @@ firrtl.circuit "Test" {
 
 // -----
 
+// A subaccess placed in a layerblock does not make the vector it indexes part
+// of the layerblock.
+firrtl.circuit "Test" {
+  firrtl.layer @DV bind {}
+  firrtl.module @Test(in %x: !firrtl.uint<8>, out %o: !firrtl.vector<uint<8>, 4>) {
+    %i = firrtl.wire : !firrtl.colored<uint<2>, @DV>
+    firrtl.layerblock @DV {
+      %e = firrtl.subaccess %o[%i] : !firrtl.vector<uint<8>, 4>, !firrtl.colored<uint<2>, @DV>
+      // expected-error @below {{destination is selected by an index colored @DV, but the vector's elements are uncolored}}
+      firrtl.connect %e, %x : !firrtl.colored<uint<8>, @DV>, !firrtl.uint<8>
+    }
+  }
+}
+
+// -----
+
 // The variants of an enum share their storage, so reading one variant of a
 // value built from another reads the same bits.  An enum is colored as a
 // whole or not at all.
