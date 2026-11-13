@@ -738,6 +738,30 @@ def CheckColorPreservation : Pass<"firrtl-check-color-preservation",
   }];
 }
 
+def LowerColors : Pass<"firrtl-lower-colors", "firrtl::FModuleOp"> {
+  let summary = "Lower colored hardware into layerblocks";
+  let description = [{
+    Rewrite the declared surface of colored hardware into the placement surface
+    the rest of the compiler already understands.
+
+    A color on a type says a value exists only in builds where its layer is
+    enabled; a layerblock says the same thing about a region of hardware.  This
+    pass splits every declaration whose type has colored leaves along its color
+    partition: the uncolored residue keeps the name and the position, and each
+    colored part becomes a color-dropped declaration named `name_<color>` inside
+    the layerblock for its color.  Connects are decomposed to the granularity at
+    which both sides agree on a partition, and expressions move to the block of
+    the color they already carry.
+
+    The pass belongs after ExpandWhens and InferDomains and BEFORE
+    SpecializeLayers.  SpecializeLayers can rewrite or null the layer of a probe
+    type, but deleting a colored field from a bundle is a different operation:
+    the bundle changes shape, every subfield past it shifts, and signatures
+    change.  Running this pass first means SpecializeLayers never sees a colored
+    type and needs no color awareness at all.
+  }];
+}
+
 def DropConst : Pass<"firrtl-drop-const", "firrtl::CircuitOp"> {
   let summary = "Drop 'const' modifier from types";
   let description = [{

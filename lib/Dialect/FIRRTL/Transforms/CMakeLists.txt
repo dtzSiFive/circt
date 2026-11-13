@@ -35,6 +35,7 @@ add_circt_dialect_library(CIRCTFIRRTLTransforms
   LowerAnnotations.cpp
   LowerCHIRRTL.cpp
   LowerClasses.cpp
+  LowerColors.cpp
   LowerDPI.cpp
   LowerDomains.cpp
   LowerIntmodules.cpp
