@@ -503,6 +503,52 @@ def RefImpl : FIRRTLImplType<"Ref",
   }];
 }
 
+def SocketImpl : FIRRTLImplType<"Socket", [], "::circt::firrtl::FIRRTLType"> {
+  let summary = "A write-capability handle for a driver-less sink elsewhere.";
+  let description = [{
+    A socket capability, such as `firrtl.socket<uint<1>, @A>`.  Sockets are
+    internal: LowerColoredPorts makes one for each colored input port, and
+    LowerXMR lowers them away.
+
+    Distinct sort from `firrtl.probe`/`firrtl.rwprobe`: a socket is not a
+    reference (it observes nothing), it is the affine obligation to supply
+    the one driver of a `firrtl.socket` declaration's data result. The
+    capability may be an ordinary SSA value (unlike rwprobe's inner-symbol
+    anchor) because the no-local-driver contract on the socket declaration
+    already forbids the silent-retarget hazard that symbols exist to guard
+    against.
+
+    Parameterized over the element base type, with flips removed. Not a
+    base type. Sockets are ground-typed only: no aggregates.
+
+    Layer-colored, such as `firrtl.socket<uint<1>, @A::@B>`.  The color is
+    the build condition under which the socket's target exists.  A layer
+    color on the element type says the same thing, so
+    `firrtl.socket<colored<uint<1>, @A>>` is the same type as
+    `firrtl.socket<uint<1>, @A>`: the element's color is folded into the
+    layer when the type is built.  A `firrtl.drive` of the capability
+    stands where the target exists.
+  }];
+  let parameters = (ins TypeParameter<"::circt::firrtl::FIRRTLBaseType",
+                                      "Type of the socket's element">:$type,
+                        OptionalParameter<"::mlir::SymbolRefAttr">:$layer);
+  let genAccessors = true;
+  let genStorageClass = true;
+  let genVerifyDecl = true;
+  let typeName = "firrtl.socket";
+
+  let skipDefaultBuilders = true;
+  let builders = [
+    TypeBuilderWithInferredContext<(ins "::circt::firrtl::FIRRTLBaseType":$type,
+                                        CArg<"::mlir::SymbolRefAttr", "{}">:$layer)>
+  ];
+
+  let extraClassDeclaration = [{
+    /// Return the recursive properties of the type.
+    RecursiveTypeProperties getRecursiveTypeProperties() const;
+  }];
+}
+
 def LHSTypeImpl : FIRRTLImplType<"LHS", [], "::circt::firrtl::FIRRTLType"> {
   let summary = "A wrapper for LHS types.";
   let description = [{

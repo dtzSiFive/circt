@@ -50,7 +50,7 @@ static bool isOkToPropagateName(Operation *op) {
   // regression due to recursive calls to sub-regions in mlir::isPure.
   if (op->getNumRegions() != 0)
     return false;
-  return mlir::isPure(op) || isa<NodeOp, WireOp>(op);
+  return mlir::isPure(op) || isa<NodeOp, WireOp, SocketOp>(op);
 }
 
 // Move a name hint from a soon to be deleted operation to a new operation.

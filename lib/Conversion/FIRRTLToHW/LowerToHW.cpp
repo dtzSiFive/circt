@@ -2070,6 +2070,7 @@ struct FIRRTLLowering : public FIRRTLVisitor<FIRRTLLowering, LogicalResult> {
   LogicalResult visitStmt(RefReleaseOp op);
   LogicalResult visitStmt(RefReleaseInitialOp op);
   LogicalResult visitStmt(BindOp op);
+  LogicalResult visitStmt(XMRAssignOp op);
 
   FailureOr<Value> lowerSubindex(SubindexOp op, Value input);
   FailureOr<Value> lowerSubaccess(SubaccessOp op, Value input);
@@ -3744,6 +3745,26 @@ LogicalResult FIRRTLLowering::visitDecl(WireOp op) {
   // Name attr is required on sv.wire but optional on firrtl.wire.
   auto innerSym = lowerInnerSymbol(op);
   auto name = op.getNameAttr();
+
+  // A socket's target is driven only by an XMR assign from wherever the
+  // socket is claimed; nothing in this module connects it.  The `z` seed
+  // below would be its second driver, and it would hide a missing claim
+  // from every lint that looks for an undriven net.  Declare a net with no
+  // initializer instead.  A clock target crosses as `i1`, as the assign
+  // does.
+  if (op->hasAttr(xmrDrivenAttrName)) {
+    bool isClock = isa<seq::ClockType>(resultType);
+    auto netType = isClock ? builder.getIntegerType(1) : resultType;
+    auto net =
+        sv::WireOp::create(builder, sv::NetType::get(netType), name, innerSym);
+    if (auto svAttrs = sv::getSVAttributes(op))
+      sv::setSVAttributes(net, svAttrs);
+    Value read = sv::ReadInOutOp::create(builder, net);
+    if (isClock)
+      read = seq::ToClockOp::create(builder, read);
+    return setLowering(op.getResult(), read);
+  }
+
   // This is not a temporary wire created by the compiler, so attach a symbol
   // name.
   auto wire = hw::WireOp::create(
@@ -5203,6 +5224,22 @@ LogicalResult FIRRTLLowering::visitExpr(XMRRefOp op) {
 
   return setLoweringTo<sv::XMRRefOp>(op, sv::NetType::get(xmrType), op.getRef(),
                                      op.getVerbatimSuffixAttr());
+}
+
+LogicalResult FIRRTLLowering::visitStmt(XMRAssignOp op) {
+  // The read side mints an `i1` XMR for a clock target and converts on
+  // arrival; the write side converts before departure, to the same end.
+  auto src = getLoweredNonClockValue(op.getSrc());
+  if (!src)
+    return failure();
+
+  // A continuous assign, not a force: this op *is* the target's driver,
+  // so it lowers to the same `assign` an ordinary connect would, only
+  // through a path rather than a local name.
+  auto xmr = sv::XMRRefOp::create(builder, sv::NetType::get(src.getType()),
+                                  op.getRef(), op.getVerbatimSuffixAttr());
+  sv::AssignOp::create(builder, xmr, src);
+  return success();
 }
 
 LogicalResult FIRRTLLowering::visitExpr(XMRDerefOp op) {

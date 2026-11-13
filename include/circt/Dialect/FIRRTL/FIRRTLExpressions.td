@@ -13,7 +13,9 @@
 #ifndef CIRCT_DIALECT_FIRRTL_FIRRTLEXPRESSIONS_TD
 #define CIRCT_DIALECT_FIRRTL_FIRRTLEXPRESSIONS_TD
 
+include "circt/Dialect/FIRRTL/FIRRTLAttributes.td"
 include "circt/Dialect/FIRRTL/FIRRTLDialect.td"
+include "circt/Dialect/FIRRTL/FIRRTLOpInterfaces.td"
 include "circt/Dialect/FIRRTL/FIRRTLTypes.td"
 include "circt/Dialect/FIRRTL/FIRRTLEnums.td"
 include "circt/Dialect/HW/HWAttributesNaming.td"
@@ -1837,6 +1839,91 @@ def RefSendOp: FIRRTLExprOp<"ref.send", [RefResultTypeConstraint<"base", "result
   let assemblyFormat = "$base attr-dict `:` qualified(type($base))";
 }
 
+def SocketOp : FIRRTLOp<"socket", [HasCustomSSAName, FNamableOp,
+                                    DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
+  let summary = "Declare a write-capability socket";
+  let description = [{
+    Declare a fresh sink with no local driver, and its write capability:
+    ```
+      %val, %val_cap = firrtl.socket : t1, !firrtl.socket<t1, @A>
+    ```
+    `%val` is a SOURCE: it may be read locally like any other value, but
+    driving it locally is illegal. A socket replaces the wire you would
+    have written; its one driver is owed from elsewhere in the design,
+    reached through the capability.
+
+    The capability result is passed to `firrtl.drive` to supply the
+    driver, or exported upward through a `firrtl.socket.delegate` chain to
+    delegate the obligation to an ancestor module.
+
+    Exactly one of {drive, export} must happen, for every socket, judged
+    module-locally by `-firrtl-check-socket-coverage` -- not by this op's
+    verifier, since the judgment ranges over every consumer of the
+    capability and cannot be decided at the declaration site alone.
+
+    The element type must be a ground, passive base type: sockets do
+    not carry aggregates.
+
+    A socket declaration is structure, not a conditional entity: it may
+    not be declared under a `when` or a `match`.  A layer block is not a
+    run-time condition, and a socket is declared in one the way a wire
+    is.
+
+    A socket's color lives in two places, and both count: the layer on
+    the capability result's type, and the layer blocks the declaration
+    sits in.  The socket's target exists in the builds where both hold;
+    when both are present they must lie on one path of the layer tree.
+    A layer color on the element type means the same as the layer on the
+    capability, and the capability type keeps it as the layer.  The data
+    result has the element type, carrying the socket's color or none.
+    Data whose type carries the color is colored hardware and may be read
+    anywhere; the colored connect and expression rules keep it from
+    reaching anything less colored.  Data whose type has dropped the color,
+    which is what LowerColors leaves, may be read only where the color is
+    enabled, because its type no longer says where it exists.  A
+    capability that leaves the module carries the color in its port's
+    type.
+
+    A socket is an object declaration, not a value computation: two
+    sockets are two distinct sinks even when structurally identical, so
+    the op is not Pure and may never be merged or hoisted. It carries
+    the wire-grade declaration surface (name, name kind, annotations);
+    annotations attach to the declaration's data side, never to the
+    capability. There is deliberately no inner symbol: the
+    capability needs no symbol by contract, and rwprobe-of-socket-data
+    is out of scope.
+  }];
+
+  let arguments = (ins StrAttr:$name, NameKindAttr:$nameKind,
+                       AnnotationArrayAttr:$annotations);
+  let results = (outs FIRRTLBaseType:$data, SocketType:$cap);
+
+  let builders = [
+    OpBuilder<(ins "::mlir::Type":$dataType,
+                   CArg<"StringRef", "{}">:$name,
+                   CArg<"NameKindEnum", "NameKindEnum::DroppableName">:$nameKind,
+                   CArg<"ArrayRef<Attribute>", "{}">:$annotations,
+                   CArg<"::mlir::SymbolRefAttr", "{}">:$layer), [{
+      $_state.addAttribute(getNameAttrName($_state.name),
+                           $_builder.getStringAttr(name));
+      $_state.addAttribute(getNameKindAttrName($_state.name),
+        ::circt::firrtl::NameKindEnumAttr::get($_builder.getContext(),
+                                               nameKind));
+      $_state.addAttribute(getAnnotationsAttrName($_state.name),
+                           $_builder.getArrayAttr(annotations));
+      $_state.addTypes(dataType);
+      $_state.addTypes(SocketType::get(
+          type_cast<FIRRTLBaseType>(dataType).getPassiveType(), layer));
+    }]>
+  ];
+
+  let hasVerifier = 1;
+  let assemblyFormat = [{
+    `` custom<NameKind>($nameKind) `` custom<FIRRTLImplicitSSAName>(attr-dict)
+    `:` type($data) `,` type($cap)
+  }];
+}
+
 def RefSubOp : FIRRTLExprOp<"ref.sub"> {
   let summary = "Extract an element of an aggregate RefType value";
   let description = [{
@@ -1924,6 +2011,37 @@ def XMRDerefOp : FIRRTLOp<"xmr.deref", [
   let arguments = (ins FlatSymbolRefAttr:$ref, DefaultValuedAttr<StrAttr, "{}">:$verbatimSuffix);
   let results = (outs PassiveType:$dest);
   let assemblyFormat = "$ref (`,` $verbatimSuffix^)? attr-dict `:` qualified(type($dest))";
+}
+
+def XMRAssignOp : FIRRTLOp<"xmr.assign", [
+    DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
+  let summary = "FIRRTL XMR operation, continuously driving an XMR target.";
+  let description = [{
+    A "write at a distance", taking a (symbol-ref to a) hierarchical path
+    and a value, driving the target with that value continuously.
+
+    The mirror of `xmr.deref`, and the same tier: both are what a
+    source-level reference lowers *into* once its path is resolved, not
+    something a frontend writes.  `ref.resolve` becomes `xmr.deref`;
+    `drive` becomes this.  The pairing is the point -- the read side
+    already proves that "resolved path plus verbatim suffix" is the right
+    currency between LowerXMR and LowerToHW, so the write side spends the
+    same currency rather than inventing one.
+
+    The op is a statement, not an expression: it has no result, and
+    unlike `xmr.deref` it is not `Pure` -- it is the driver of the target
+    it names, so it may not be deleted, duplicated, or hoisted.
+
+    This is not `force`.  A force is a simulation-time event that
+    overrides an existing driver; this *is* the target's driver, present
+    in every build the target is, which is why it lowers to a continuous
+    assign rather than a procedural one.
+  }];
+  let arguments = (ins FlatSymbolRefAttr:$ref, FIRRTLBaseType:$src,
+                       DefaultValuedAttr<StrAttr, "{}">:$verbatimSuffix);
+  let results = (outs);
+  let assemblyFormat =
+    "$ref `,` $src (`,` $verbatimSuffix^)? attr-dict `:` qualified(type($src))";
 }
 
 //===----------------------------------------------------------------------===//

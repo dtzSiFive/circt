@@ -33,6 +33,7 @@ struct FVectorTypeStorage;
 struct FEnumTypeStorage;
 struct CMemoryTypeStorage;
 struct RefTypeStorage;
+struct SocketTypeStorage;
 struct LHSTypeStorage;
 struct BaseTypeAliasStorage;
 struct OpenBundleTypeStorage;
@@ -55,6 +56,7 @@ class OpenVectorType;
 class FVectorType;
 class FEnumType;
 class RefType;
+class SocketType;
 class LHSType;
 class PropertyType;
 class StringType;
@@ -216,8 +218,9 @@ public:
   /// Support method to enable LLVM-style type casting.
   static bool classof(Type type) {
     return llvm::isa<FIRRTLDialect>(type.getDialect()) &&
-           !llvm::isa<PropertyType, RefType, LHSType, OpenBundleType,
-                      OpenVectorType, FStringType, DomainType>(type);
+           !llvm::isa<PropertyType, RefType, SocketType, LHSType,
+                      OpenBundleType, OpenVectorType, FStringType, DomainType>(
+               type);
   }
 
   /// Returns true if this is a non-const "passive" that which is not analog.

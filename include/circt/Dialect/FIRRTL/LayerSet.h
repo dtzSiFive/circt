@@ -11,6 +11,7 @@
 
 #include "circt/Support/LLVM.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "llvm/ADT/SmallSet.h"
 
 namespace circt {
 namespace firrtl {
@@ -41,6 +42,19 @@ struct LayerSetCompare {
 };
 
 using LayerSet = SmallSet<SymbolRefAttr, 4, LayerSetCompare>;
+
+/// The layers enabled at an operation: the layer blocks around it and the
+/// layers its module enables.
+LayerSet getAmbientLayersAt(Operation *op);
+
+/// The layers under which the target a socket capability names exists: the
+/// layer on the capability's type, together with the layers enabled where the
+/// capability is declared.
+LayerSet getSocketExistence(Value cap);
+
+/// True if `layer` is in `layers` or is an ancestor of a layer in it, that is,
+/// if every build that enables all of `layers` enables `layer`.
+bool isLayerCompatibleWith(SymbolRefAttr layer, const LayerSet &layers);
 
 } // namespace firrtl
 } // namespace circt

@@ -317,8 +317,7 @@ static ParseResult parseNameKind(OpAsmParser &parser,
 // Layer Verification Utilities
 //===----------------------------------------------------------------------===//
 
-/// Get the ambient layers active at the given op.
-static LayerSet getAmbientLayersAt(Operation *op) {
+LayerSet circt::firrtl::getAmbientLayersAt(Operation *op) {
   // Crawl through the parent ops, accumulating all ambient layers at the given
   // operation.
   LayerSet result;
@@ -356,6 +355,27 @@ static LayerSet getLayersFor(Value value) {
   return result;
 }
 
+// For a port, the layers enabled where it is declared are the layers its
+// module enables; for anything else, the layer blocks around it as well.
+// Where a delegate that carries the capability happens to sit says nothing
+// about the target.
+LayerSet circt::firrtl::getSocketExistence(Value cap) {
+  LayerSet result;
+  auto root = getFieldRefFromValue(cap).getValue();
+  if (auto arg = dyn_cast<BlockArgument>(root)) {
+    if (auto module = dyn_cast<FModuleLike>(arg.getOwner()->getParentOp())) {
+      auto layers = module.getLayersAttr().getAsRange<SymbolRefAttr>();
+      result.insert(layers.begin(), layers.end());
+    }
+  } else {
+    result = getAmbientLayersAt(root.getDefiningOp());
+  }
+  if (auto type = type_dyn_cast<SocketType>(cap.getType()))
+    if (auto layer = type.getLayer())
+      result.insert(layer);
+  return result;
+}
+
 /// Check that the source layer is compatible with the destination layer.
 /// Either the source and destination are identical, or the source-layer
 /// is a parent of the destination. For example `A` is compatible with `A.B.C`,
@@ -383,9 +403,8 @@ static bool isLayerCompatibleWith(mlir::SymbolRefAttr srcLayer,
                       [](auto x) { return std::get<0>(x) == std::get<1>(x); });
 }
 
-/// Check that the source layer is present in the destination layers.
-static bool isLayerCompatibleWith(SymbolRefAttr srcLayer,
-                                  const LayerSet &dstLayers) {
+bool circt::firrtl::isLayerCompatibleWith(SymbolRefAttr srcLayer,
+                                          const LayerSet &dstLayers) {
   // fast path: the required layer is directly listed in the provided layers.
   if (dstLayers.contains(srcLayer))
     return true;
@@ -393,7 +412,7 @@ static bool isLayerCompatibleWith(SymbolRefAttr srcLayer,
   // Slow path: the required layer is not directly listed in the provided
   // layers, but the layer may still be provided by a nested layer.
   return any_of(dstLayers, [=](SymbolRefAttr dstLayer) {
-    return isLayerCompatibleWith(srcLayer, dstLayer);
+    return ::isLayerCompatibleWith(srcLayer, dstLayer);
   });
 }
 
@@ -1836,11 +1855,10 @@ LogicalResult FIntModuleOp::verify() {
   return success();
 }
 
-static LogicalResult verifyProbeType(RefType refType, Location loc,
-                                     CircuitOp circuitOp,
-                                     SymbolTableCollection &symbolTable,
-                                     Twine start) {
-  auto layer = refType.getLayer();
+static LogicalResult verifyLayerColorSymbol(SymbolRefAttr layer, Location loc,
+                                            CircuitOp circuitOp,
+                                            SymbolTableCollection &symbolTable,
+                                            Twine start) {
   if (!layer)
     return success();
   auto *layerOp = symbolTable.lookupSymbolIn(circuitOp, layer);
@@ -1965,6 +1983,24 @@ static LogicalResult verifyColorSymbolUses(Type type, Location loc,
   return walk(firrtlType);
 }
 
+static LogicalResult verifyProbeType(RefType refType, Location loc,
+                                     CircuitOp circuitOp,
+                                     SymbolTableCollection &symbolTable,
+                                     Twine start) {
+  return verifyLayerColorSymbol(refType.getLayer(), loc, circuitOp, symbolTable,
+                                start);
+}
+
+/// A socket's color names a layer exactly as a probe's does, and an
+/// unknown one is diagnosed the same way.
+static LogicalResult verifySocketType(SocketType socketType, Location loc,
+                                      CircuitOp circuitOp,
+                                      SymbolTableCollection &symbolTable,
+                                      Twine start) {
+  return verifyLayerColorSymbol(socketType.getLayer(), loc, circuitOp,
+                                symbolTable, start);
+}
+
 static LogicalResult verifyPortSymbolUses(FModuleLike module,
                                           SymbolTableCollection &symbolTable) {
   // verify types in ports.
@@ -1981,6 +2017,14 @@ static LogicalResult verifyPortSymbolUses(FModuleLike module,
       if (failed(verifyProbeType(
               refType, module.getPortLocation(i), circuitOp, symbolTable,
               Twine("probe port '") + module.getPortName(i) + "' is")))
+        return failure();
+      continue;
+    }
+
+    if (auto socketType = type_dyn_cast<SocketType>(type)) {
+      if (failed(verifySocketType(
+              socketType, module.getPortLocation(i), circuitOp, symbolTable,
+              Twine("socket port '") + module.getPortName(i) + "' is")))
         return failure();
       continue;
     }
@@ -4389,6 +4433,11 @@ LogicalResult WireOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
         refType, getLoc(), getOperation()->getParentOfType<CircuitOp>(),
         symbolTable, Twine("'") + getOperationName() + "' op is");
 
+  if (auto socketType = type_dyn_cast<SocketType>(getType(0)))
+    return verifySocketType(
+        socketType, getLoc(), getOperation()->getParentOfType<CircuitOp>(),
+        symbolTable, Twine("'") + getOperationName() + "' op is");
+
   if (auto domainType = type_dyn_cast<DomainType>(getType(0)))
     return domainType.verifySymbolUses(getOperation(), symbolTable);
 
@@ -4688,7 +4737,17 @@ static LogicalResult checkSingleConnect(FConnectLike connect) {
   // may be expensive, consider adding something to FModuleLike's to check it
   // there instead)
   auto dest = connect.getDest();
+  // A socket-typed destination has two independent roles that happen to
+  // share the `dest` operand name: a `ref.define` routes the capability
+  // INTO it (the obligation arriving), while a `firrtl.drive` claims it
+  // (the obligation being discharged). Those are not competing definers of
+  // one value; a socket-typed wire chain link legally has exactly one of
+  // each. `-firrtl-check-socket-coverage` accounts for both roles
+  // separately, so a `firrtl.drive` never counts as another driver here.
+  bool destIsSocket = type_isa<SocketType>(dest.getType());
   for (auto *user : dest.getUsers()) {
+    if (destIsSocket && isa<DriveOp>(user))
+      continue;
     if (auto c = dyn_cast<FConnectLike>(user);
         c && c.getDest() == dest && c != connect) {
       auto diag = connect.emitError("destination cannot be driven by multiple "
@@ -4952,6 +5011,228 @@ LogicalResult RefDefineOp::verify() {
   return checkLayerCompatibility(getOperation(), ambientLayers, dstLayers,
                                  "has more layer requirements than destination",
                                  "additional layers required");
+}
+
+LogicalResult SocketDelegateOp::verify() {
+  // Flow verification: the dest must be sink flow (an output socket port
+  // or a wire hop); everything else is rejected there.
+  if (failed(checkConnectFlow(*this)))
+    return failure();
+
+  // Exactly one forward per dest. A drive on the same socket-typed dest
+  // is the wire hop's other role, exempted inside checkSingleConnect.
+  if (failed(checkSingleConnect(*this)))
+    return failure();
+
+  // SameTypeOperands makes the two capabilities' type colors identical,
+  // so a delegate cannot restate a color.  Equal types are not the whole
+  // law, though.  A delegate is one of the two ways an obligation is
+  // discharged, and it can be placed in a layer block, and its source and
+  // destination can be declared in different ones.  Two clauses cover
+  // what the types cannot see.
+  auto *op = getOperation();
+  auto destExistence = getSocketExistence(getDest());
+
+  // `ref.define`'s layer clause, and owed for the same reason: a delegate
+  // that is more gated than the obligation it carries leaves the
+  // obligation undischarged in a build without it.
+  if (failed(checkLayerCompatibility(
+          op, getAmbientLayersAt(op), destExistence,
+          "routes a socket capability from a context more gated than the "
+          "obligation it carries; in a build without this delegate the "
+          "socket is neither driven nor exported",
+          "layers gating the delegate but not the obligation")))
+    return failure();
+
+  // The target and the destination must exist in exactly the same
+  // builds.  An obligation is not monotone the way a probe's color is:
+  // a destination less gated than the target lets the capability be
+  // claimed where there is nothing to drive, and one more gated leaves the
+  // target undriven where it does exist.  The first needs no check of its
+  // own: the source's declaration dominates this delegate, so the layer
+  // blocks around it are around the delegate too, and the clause above
+  // holds them to the destination; the type halves are equal.  The second
+  // is not implied when the destination is a wire hop declared in a layer
+  // block and the source a capability from outside it.
+  return checkLayerCompatibility(
+      op, destExistence, getSocketExistence(getSrc()),
+      "routes a socket capability into a destination more gated than its "
+      "target; in a build without the destination the target is undriven",
+      "layers gating the destination but not the target");
+}
+
+LogicalResult SocketOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+  return verifySocketType(getCap().getType(), getLoc(),
+                          getOperation()->getParentOfType<CircuitOp>(),
+                          symbolTable,
+                          Twine("'") + getOperationName() + "' op is");
+}
+
+void SocketOp::getAsmResultNames(OpAsmSetValueNameFn setNameFn) {
+  // Mirror the forceable-declaration idiom for dual results: the data
+  // result carries the declaration's name, the capability a suffix.
+  StringRef name = getName();
+  if (name.empty())
+    return;
+  setNameFn(getData(), name);
+  setNameFn(getCap(), (name + "_cap").str());
+}
+
+LogicalResult SocketOp::verify() {
+  // `SocketResultTypeConstraint` already ties `cap`'s element type to
+  // `data`'s type, so checking `data` here covers both results; route
+  // through the type verifier so builder-constructed types obey the same
+  // element laws (ground-only, no analog) as parsed ones.
+  if (failed(SocketType::verify([&]() { return emitOpError(); },
+                                getData().getType(),
+                                getCap().getType().getLayer())))
+    return failure();
+
+  // The data result is the element: the same type, carrying the socket's
+  // color or no color at all.
+  auto capType = getCap().getType();
+  auto dataType = getData().getType();
+  if (dataType.getAllColorDroppedType() != capType.getType())
+    return emitOpError("data type ")
+           << dataType << " is not the element type of its capability "
+           << capType;
+  auto dataColor = dataType.getColor();
+  if (dataColor && dataColor != capType.getLayer())
+    return emitOpError("data type ")
+           << dataType << " carries a color other than its capability's "
+           << capType;
+
+  // A socket declaration is structure, not a conditional entity: `when`
+  // and `match` are run-time conditions, and loud rejection beats
+  // `ref.define`'s silent unconditionality.  A layer block is not a
+  // run-time condition; it is where hardware that exists in some builds
+  // is written, and a socket is declared there the way a wire is.
+  Operation *parent = (*this)->getParentOp();
+  auto block = dyn_cast_or_null<LayerBlockOp>(parent);
+  while (isa_and_nonnull<LayerBlockOp>(parent))
+    parent = parent->getParentOp();
+  if (!isa_and_nonnull<FModuleOp>(parent))
+    return emitOpError("a socket declaration is structure, not a "
+                       "conditional entity; it must be declared in the "
+                       "module body or a layer block, not under a when or "
+                       "match");
+
+  // A socket's color lives in two places, and both count: the layer on
+  // its capability type and the layer blocks it is declared in.  Its
+  // target exists in the builds where both hold, which is the deeper of
+  // the two when they lie on one path of the layer tree.  When they do
+  // not, no layer block can be both, so no drive could ever claim it.
+  auto layer = getCap().getType().getLayer();
+  if (layer && block) {
+    auto blockLayer = block.getLayerName();
+    if (!::isLayerCompatibleWith(layer, blockLayer) &&
+        !::isLayerCompatibleWith(blockLayer, layer))
+      return emitOpError("is colored ")
+             << layer << " but declared in a layer block of " << blockLayer
+             << "; the two do not lie on one path of the layer tree";
+  }
+
+  // Data whose type carries the socket's color is ordinary colored
+  // hardware: it may be read anywhere, and the rules for colored connects and
+  // expressions keep it from reaching anything less colored.
+  if (dataColor || !layer)
+    return success();
+
+  // Data whose type has dropped the color is the form LowerColors leaves.
+  // Its type no longer says where it exists, so every read must already sit
+  // where the color is enabled.
+  auto existence = getSocketExistence(getCap());
+  for (Operation *user : getData().getUsers())
+    if (failed(checkLayerCompatibility(
+            user, existence, getAmbientLayersAt(user),
+            "reads socket \"" + getName() +
+                "\" outside its color; its data type does not carry the "
+                "color, so it may be read only where the color is enabled",
+            "socket color not enabled at the read")))
+      return failure();
+
+  return success();
+}
+
+/// Parse the type suffix of a drive: the source type, then the destination
+/// type.
+static ParseResult parseDriveTypes(OpAsmParser &parser, Type &destType,
+                                   Type &srcType) {
+  return failure(parser.parseType(srcType) || parser.parseComma() ||
+                 parser.parseType(destType));
+}
+
+static void printDriveTypes(OpAsmPrinter &p, Operation *op, Type destType,
+                            Type srcType) {
+  p << srcType << ", " << destType;
+}
+
+LogicalResult DriveOp::verify() {
+  // Drive is unconditional structure, like `ref.define`: conditionality
+  // enters through the driven value, never through the drive statement.
+  // Layer blocks are not an exception to that law but the subject of the
+  // next one: a layer block is not a run-time condition, it is the
+  // build-time existence context the drive's position is checked against.
+  Operation *parent = (*this)->getParentOp();
+  while (isa_and_nonnull<LayerBlockOp>(parent))
+    parent = parent->getParentOp();
+  if (!isa_and_nonnull<FModuleOp>(parent))
+    return emitOpError("drive is unconditional structure; conditionality "
+                       "enters through the driven value, not the drive "
+                       "statement; it must be declared directly in the "
+                       "module body or in a layer block, not under a when "
+                       "or match");
+
+  // A drive is a write into the socket's target, and it stands exactly where
+  // the target exists, which lowering reads as the target's position.
+  //
+  // Where the target exists is read at the value the capability is held as:
+  // its type's color and the layer blocks it was declared in.
+  auto ambient = getAmbientLayersAt(getOperation());
+  LayerSet color = getSocketExistence(getDest());
+  if (failed(checkLayerCompatibility(
+          getOperation(), ambient, color,
+          "drives a socket from a context more gated than its color; the "
+          "socket's obligation exists in builds where this drive does not",
+          "layers gating the drive but not the socket")) ||
+      failed(checkLayerCompatibility(
+          getOperation(), color, ambient,
+          "drives a socket from a context less gated than its color; a "
+          "drive stands where the socket's target exists",
+          "layers gating the socket but not the drive")))
+    return failure();
+
+  // The source type must equal the element type: a socket has exactly one
+  // driver, so there is no multi-driver join to justify implicit widening.
+  //
+  // The source may carry layer colors; the element's color is the socket's
+  // layer.  The data's color, joined with where the drive stands, may be at
+  // most where the target exists; the drive's position was checked above.
+  // Compare the rest of the type with the colors dropped.
+  auto eltType = getDest().getType().getType();
+  auto srcType = getSrc().getType();
+  if (srcType.containsColor()) {
+    auto ceil = getCeilColor(srcType);
+    if (!ceil)
+      return emitOpError("drives a socket with data whose leaves have sibling "
+                         "layer colors, which have no join");
+    if (*ceil) {
+      LayerSet dataColor;
+      dataColor.insert(*ceil);
+      if (failed(checkLayerCompatibility(
+              getOperation(), dataColor, color,
+              "drives a socket with data colored deeper than where the "
+              "socket's target exists",
+              "data colors the target does not exist under")))
+        return failure();
+    }
+    srcType = mapColors(srcType, [](SymbolRefAttr) { return SymbolRefAttr(); });
+  }
+  if (srcType != eltType)
+    return emitOpError("source type ")
+           << srcType << " must equal the socket element type " << eltType;
+
+  return success();
 }
 
 LogicalResult PropAssignOp::verify() {
@@ -7895,6 +8176,19 @@ LogicalResult XMRDerefOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   return success();
 }
 
+LogicalResult
+XMRAssignOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+  auto *target = symbolTable.lookupNearestSymbolFrom(*this, getRefAttr());
+  if (!target)
+    return emitOpError("has an invalid symbol reference");
+
+  if (!isa<hw::HierPathOp>(target))
+    return emitOpError("does not target a hierpath op");
+
+  // TODO: Verify that the target's type matches the type of this op.
+  return success();
+}
+
 //===----------------------------------------------------------------------===//
 // Layer Block Operations
 //===----------------------------------------------------------------------===//
@@ -7994,6 +8288,20 @@ LogicalResult LayerBlockOp::verify() {
         if (auto connect = dyn_cast<FConnectLike>(op)) {
           // ref.define is allowed to drive probes outside the layerblock.
           if (isa<RefDefineOp>(connect))
+            return WalkResult::advance();
+
+          // A drive is allowed to claim a socket declared outside the
+          // layer block, because DriveOp::verify holds the drive to exactly
+          // the builds the socket's target exists in.  The target therefore
+          // exists only where this block does, which is the property this
+          // check exists to protect.
+          //
+          // socket.delegate is exempted on the same terms as ref.define:
+          // it carries its own layer clause, which holds the delegate no
+          // more gated than the obligation it routes, and a second clause
+          // holding the source's target and the destination to the same
+          // builds.  Together they protect what this check protects.
+          if (isa<SocketDelegateOp, DriveOp>(connect))
             return WalkResult::advance();
 
           // Verify that connects only drive values declared in the layer block.

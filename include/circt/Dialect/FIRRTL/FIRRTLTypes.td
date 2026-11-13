@@ -105,6 +105,8 @@ def ResetType : FIRRTLDialectAliasTypeHelper<"ResetType", "reset type">;
 
 def RefType : FIRRTLDialectTypeHelper<"RefType", "reference type">;
 
+def SocketType : FIRRTLDialectTypeHelper<"SocketType", "socket type">;
+
 def RWProbe : FIRRTLDialectType<
   CPred<"type_isa<RefType>($_self) && type_cast<RefType>($_self).getForceable()">,
    "rwprobe type", "::circt::firrtl::RefType">;

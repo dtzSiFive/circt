@@ -489,6 +489,23 @@ private:
 
 LogicalResult Emitter::finalize() { return failure(encounteredError); }
 
+/// Whether a module holds a socket.  Sockets exist only inside the compiler,
+/// so they have no .fir spelling.
+static bool hasSocket(FModuleLike module) {
+  auto isSocket = [](Type type) { return type_isa<SocketType>(type); };
+  if (llvm::any_of(module.getPortTypes(), [&](Attribute type) {
+        return isSocket(cast<TypeAttr>(type).getValue());
+      }))
+    return true;
+  return module
+      ->walk([&](Operation *op) {
+        return llvm::any_of(op->getResultTypes(), isSocket)
+                   ? WalkResult::interrupt()
+                   : WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
 /// Emit an entire circuit.
 void Emitter::emitCircuit(CircuitOp op) {
   circuitNamespace.add(op);
@@ -510,6 +527,10 @@ void Emitter::emitCircuit(CircuitOp op) {
         break;
       TypeSwitch<Operation *>(&bodyOp)
           .Case<FModuleOp, FExtModuleOp, FIntModuleOp>([&](auto op) {
+            if (hasSocket(op)) {
+              emitOpError(op, "has a socket, which has no .fir spelling");
+              return;
+            }
             emitModule(op);
             ps << PP::newline;
           })

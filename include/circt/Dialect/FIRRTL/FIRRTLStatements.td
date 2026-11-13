@@ -108,6 +108,118 @@ def RefDefineOp : FIRRTLOp<"ref.define", [SameTypeOperands, FConnectLike]> {
   }];
 }
 
+def SocketDelegateOp
+    : FIRRTLOp<"socket.delegate", [SameTypeOperands, FConnectLike]> {
+  let summary = "Delegate a socket capability";
+  let description = [{
+    Delegate the source socket capability to the destination:
+    ```
+      firrtl.socket.delegate %dest, %src : !firrtl.socket<t1, @A>
+    ```
+    The routing (export/delegation) half of the socket contract: the
+    obligation held as `%src` (a socket declaration's cap result, a
+    socket-typed instance result, or a wire hop) is carried into
+    `%dest` (an output socket port, or a wire hop), one module at a
+    time, exactly as `firrtl.ref.define` chains route probes.
+
+    Delegation is when-transparent, like `ref.define`: it is never
+    conditional even under a `when` (and the coverage checker rejects
+    a delegate lexically under one -- runtime-conditional routing of
+    an obligation is unsatisfiable). Exactly-once consumption of the
+    delegated capability is judged by
+    `-firrtl-check-socket-coverage`, not by this op's verifier.
+
+    A delegate may sit in a layer block, and is then held to
+    `ref.define`'s layer clause: it may be no more gated than the
+    builds its destination's target exists in.  That is what routes a
+    socket declared in a layer block, or one reached through an
+    instance under one, out through a port that carries the color.  The
+    destination may not be more gated than the source's target either,
+    which matters for a wire hop declared in a layer block.  Where a
+    target exists is read at the value its capability was minted as:
+    the color of that value's type plus the layers enabled where it is
+    declared.
+
+    NOTE TO PASS AUTHORS -- this op COUNTER-FLOWS. It carries
+    `FConnectLike` for its operand shape, but that trait's usual
+    reading, a value flowing src->dest, is *false* here. A read
+    capability co-flows: `ref.define` moves the reference src->dest
+    and its value rides along with it. A write capability does not:
+    this op routes the obligation src->dest while the value that
+    obligation demands travels dest->src, arriving from the `drive`
+    above it. Any analysis walking `FConnectLike` edges as dataflow
+    must model that reversal or exclude sockets explicitly; treating
+    this op like a connect propagates values backwards.
+
+    A distinct op from `ref.define`, following the per-sort-verb pattern
+    of connect / define / propassign / domain.define: sockets are not
+    references, and keeping the sorts on separate ops keeps every
+    reference-only consumer's typed accessors sound with no operand
+    inspection.
+  }];
+  let arguments = (ins SocketType:$dest, SocketType:$src);
+
+  let hasVerifier = 1;
+
+  let assemblyFormat =
+    "$dest `,` $src  attr-dict `:` qualified(type($dest))";
+
+  let extraClassDeclaration = [{
+    static ConnectBehaviorKind getConnectBehaviorKind() {
+      return ConnectBehaviorKind::StaticSingleConnect;
+    }
+  }];
+}
+
+def DriveOp : FIRRTLOp<"drive", [FConnectLike]> {
+  let summary = "Claim a socket capability and supply its driver";
+  let description = [{
+    ```
+      firrtl.drive %cap, %v : t1, !firrtl.socket<t1, @A>
+    ```
+    Claims the write capability `%cap` (a `firrtl.socket<t1, @A>`) and
+    supplies `%v` (of the socket's element type `t1`) as its driver.
+
+    Mixed operand types, precedented by `ref.define`: the destination is
+    the capability-typed side, the source is the plain element value.
+
+    The source type must equal the socket element type: a socket has
+    exactly one driver, so there is no multi-driver join to justify
+    implicit widening.
+
+    Whether `dest` is driven more than once, or not at all, is judged
+    by `-firrtl-check-socket-coverage`, module by module: that
+    judgment ranges over every consumer of the capability and cannot
+    be decided from this op alone.
+
+    A drive is unconditional structure, like `ref.define`: runtime
+    conditionality enters through the driven value (an ordinary
+    frontend proxy wire), never through the drive statement itself. A
+    drive inside a `when` or a `match` is rejected.  A drive is a write
+    into the socket's target and stands exactly where the target exists:
+    in the layer blocks of the capability's color and of the blocks around
+    the socket or instance that holds it.
+
+    The printed form spells both types:
+    ```
+      firrtl.drive %cap, %v : !firrtl.uint<4>, !firrtl.socket<uint<4>, @A>
+    ```
+  }];
+  let arguments = (ins SocketType:$dest, FIRRTLBaseType:$src);
+  let results = (outs);
+
+  let hasVerifier = 1;
+
+  let assemblyFormat =
+    "$dest `,` $src attr-dict `:` custom<DriveTypes>(type($dest), type($src))";
+
+  let extraClassDeclaration = [{
+    static ConnectBehaviorKind getConnectBehaviorKind() {
+      return ConnectBehaviorKind::StaticSingleConnect;
+    }
+  }];
+}
+
 def DomainDefineOp
     : FIRRTLOp<"domain.define", [SameTypeOperands, FConnectLike]> {
   let summary = "FIRRTL Define Domains.";

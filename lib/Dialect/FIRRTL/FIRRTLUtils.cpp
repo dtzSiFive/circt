@@ -103,6 +103,9 @@ void circt::firrtl::emitConnect(ImplicitLocOpBuilder &builder, Value dst,
       if (dstFType != srcFType)
         src = RefCastOp::create(builder, dstFType, src);
       RefDefineOp::create(builder, dst, src);
+    } else if (type_isa<SocketType>(dstFType)) {
+      // Socket capabilities route through delegates.
+      SocketDelegateOp::create(builder, dst, src);
     } else if (type_isa<PropertyType>(dstFType) &&
                type_isa<PropertyType>(srcFType)) {
       // Properties use propassign.

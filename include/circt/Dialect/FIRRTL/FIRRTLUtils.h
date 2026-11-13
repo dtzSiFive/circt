@@ -268,13 +268,14 @@ getInnerRefTo(FModuleLike mod, size_t portIdx, uint64_t fieldID,
 // Type utilities
 //===----------------------------------------------------------------------===//
 
-/// If it is a base type, return it as is. If reftype, return wrapped base type.
-/// Otherwise, return null.
+/// If it is a base type, return it as is. If reftype or socket, return the
+/// wrapped base type. Otherwise, return null.
 inline FIRRTLBaseType getBaseType(Type type) {
   return TypeSwitch<Type, FIRRTLBaseType>(type)
       .Case<FIRRTLBaseType>([](auto base) { return base; })
       .Case<LHSType>([](auto lhs) { return lhs.getType(); })
       .Case<RefType>([](auto ref) { return ref.getType(); })
+      .Case<SocketType>([](auto socket) { return socket.getType(); })
       .Default([](Type type) { return nullptr; });
 }
 
@@ -293,6 +294,9 @@ inline FIRRTLType mapBaseType(FIRRTLType type,
       .Case<RefType>([&](auto ref) {
         return RefType::get(fn(ref.getType()), ref.getForceable(),
                             ref.getLayer());
+      })
+      .Case<SocketType>([&](auto socket) {
+        return SocketType::get(fn(socket.getType()), socket.getLayer());
       });
 }
 
@@ -309,8 +313,23 @@ mapBaseTypeNullable(FIRRTLType type,
         if (!result)
           return {};
         return RefType::get(result, ref.getForceable(), ref.getLayer());
+      })
+      .Case<SocketType>([&](auto socket) -> FIRRTLType {
+        auto result = fn(socket.getType());
+        if (!result)
+          return {};
+        return SocketType::get(result, socket.getLayer());
       });
 }
+
+//===----------------------------------------------------------------------===//
+// Socket capability graph
+//===----------------------------------------------------------------------===//
+
+/// The discardable attribute LowerXMR puts on the wire it mints as a socket's
+/// target.  Such a wire is driven only by an XMR assign from the claim site,
+/// so lowering gives it no initializer.
+constexpr llvm::StringLiteral xmrDrivenAttrName = "firrtl.xmr_driven";
 
 /// Given a type, return the corresponding lowered type for the HW dialect.
 /// Non-FIRRTL types are simply passed through. This returns a null type if it

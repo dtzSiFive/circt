@@ -2063,6 +2063,53 @@ firrtl.circuit "InstanceChoiceTest" {
     firrtl.matchingconnect %out, %inst_out : !firrtl.uint<8>
     firrtl.instance_choice inst {instance_macro = @targets$Power$InstanceChoiceTest$inst} @Bar alternatives @Power { @Low -> @Baz } ()
   }
+
+}
+
+// -----
+
+// An XMR assign is a continuous driver reached through a path: the same
+// `assign` an ordinary connect emits, against an `sv.xmr.ref` instead of
+// a local name.  It is not a force -- no procedural block and no
+// SYNTHESIS guard, because this IS the target's driver rather than an
+// override of one.
+firrtl.circuit "XMRAssignLowering" {
+  hw.hierpath private @xmrPath [@XMRAssignLowering]
+  // CHECK-LABEL: hw.module @XMRAssignLowering
+  firrtl.module @XMRAssignLowering(in %v: !firrtl.uint<8>, in %clk: !firrtl.clock) {
+    // CHECK: %[[I1:.+]] = seq.from_clock %clk
+    // CHECK: %[[REF:.+]] = sv.xmr.ref @xmrPath : !sv.net<i8>
+    // CHECK-NEXT: sv.assign %[[REF]], %v : !sv.net<i8>, i8
+    firrtl.xmr.assign @xmrPath, %v : !firrtl.uint<8>
+    // A clock target crosses as `i1`, matching what xmr.deref mints for
+    // one on the way in.
+    // CHECK-NEXT: %[[CLKREF:.+]] = sv.xmr.ref @xmrPath "suffix" : !sv.net<i1>
+    // CHECK-NEXT: sv.assign %[[CLKREF]], %[[I1]] : !sv.net<i1>, i1
+    firrtl.xmr.assign @xmrPath, %clk, "suffix" : !firrtl.clock
+  }
+}
+
+// -----
+
+// The target of an XMR assign has no other driver, and a socket's target
+// is marked so by LowerXMR.  It lowers to a net with no initializer: a z
+// seed would be a second driver and would hide a missing claim from lint.
+// A clock target is an `i1` net, as the assign into it is.
+firrtl.circuit "XMRDrivenWire" {
+  // CHECK-LABEL: hw.module @XMRDrivenWire
+  firrtl.module @XMRDrivenWire(out %o: !firrtl.uint<8>, out %c: !firrtl.clock) {
+    // CHECK-NOT: sv.constantZ
+    // CHECK: %cfg = sv.wire sym @cfg : !sv.net<i8>
+    // CHECK-NEXT: %[[CFG:.+]] = sv.read_inout %cfg : !sv.net<i8>
+    %cfg = firrtl.wire sym @cfg interesting_name {firrtl.xmr_driven} : !firrtl.uint<8>
+    // CHECK-NEXT: %ck = sv.wire sym @ck : !sv.net<i1>
+    // CHECK-NEXT: %[[CK:.+]] = sv.read_inout %ck : !sv.net<i1>
+    // CHECK-NEXT: %[[CKC:.+]] = seq.to_clock %[[CK]]
+    %ck = firrtl.wire sym @ck interesting_name {firrtl.xmr_driven} : !firrtl.clock
+    // CHECK: hw.output %[[CFG]], %[[CKC]] : i8, !seq.clock
+    firrtl.matchingconnect %o, %cfg : !firrtl.uint<8>
+    firrtl.matchingconnect %c, %ck : !firrtl.clock
+  }
 }
 
 // -----

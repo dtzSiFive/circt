@@ -47,6 +47,22 @@ static LogicalResult verifyNoInputProbes(FModuleLike module) {
   return success();
 }
 
+/// A socket port is made by LowerColoredPorts for a module's colored input,
+/// and points out of that module: the capability flows up, the driver comes
+/// down.
+static LogicalResult verifySocketPorts(FModuleLike module) {
+  for (auto &pi : module.getPorts()) {
+    if (!type_isa<SocketType>(pi.type))
+      continue;
+    if (!pi.isOutput())
+      return emitError(pi.loc, "socket ports are output-only; the capability "
+                               "flows up, the driver comes down");
+    if (!isa<FModuleOp>(module))
+      return emitError(pi.loc, "only a module may have a socket port");
+  }
+  return success();
+}
+
 LogicalResult circt::firrtl::verifyModuleLikeOpInterface(FModuleLike module) {
   // Verify port types first.  This is used as the basis for the number of
   // ports required everywhere else.
@@ -193,7 +209,7 @@ LogicalResult circt::firrtl::verifyModuleLikeOpInterface(FModuleLike module) {
   if (module->getNumRegions() != 1)
     return module.emitOpError("requires one region");
 
-  if (failed(verifyNoInputProbes(module)))
+  if (failed(verifyNoInputProbes(module)) || failed(verifySocketPorts(module)))
     return failure();
 
   return success();

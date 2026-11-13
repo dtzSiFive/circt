@@ -267,15 +267,16 @@ public:
     auto *thisCast = static_cast<ConcreteType *>(this);
     return TypeSwitch<Operation *, ResultType>(op)
         .template Case<AttachOp, ConnectOp, MatchingConnectOp, RefDefineOp,
-                       DomainDefineOp, ForceOp, PrintFOp, FPrintFOp, FFlushOp,
-                       SkipOp, StopOp, WhenOp, AssertOp, AssumeOp, CoverOp,
-                       PropAssignOp, RegistryInsertOp, RefForceOp,
-                       RefForceInitialOp, RefReleaseOp, RefReleaseInitialOp,
-                       FPGAProbeIntrinsicOp, VerifAssertIntrinsicOp,
-                       VerifAssumeIntrinsicOp, UnclockedAssumeIntrinsicOp,
-                       VerifCoverIntrinsicOp, VerifRequireIntrinsicOp,
-                       VerifEnsureIntrinsicOp, LayerBlockOp, MatchOp,
-                       ViewIntrinsicOp, BindOp>([&](auto opNode) -> ResultType {
+                       SocketDelegateOp, DriveOp, DomainDefineOp, ForceOp,
+                       PrintFOp, FPrintFOp, FFlushOp, SkipOp, StopOp, WhenOp,
+                       AssertOp, AssumeOp, CoverOp, PropAssignOp,
+                       RegistryInsertOp, RefForceOp, RefForceInitialOp,
+                       RefReleaseOp, RefReleaseInitialOp, FPGAProbeIntrinsicOp,
+                       VerifAssertIntrinsicOp, VerifAssumeIntrinsicOp,
+                       UnclockedAssumeIntrinsicOp, VerifCoverIntrinsicOp,
+                       VerifRequireIntrinsicOp, VerifEnsureIntrinsicOp,
+                       LayerBlockOp, MatchOp, ViewIntrinsicOp, BindOp,
+                       XMRAssignOp>([&](auto opNode) -> ResultType {
           return thisCast->visitStmt(opNode, args...);
         })
         .Default([&](auto expr) -> ResultType {
@@ -304,6 +305,8 @@ public:
   HANDLE(ConnectOp);
   HANDLE(MatchingConnectOp);
   HANDLE(RefDefineOp);
+  HANDLE(SocketDelegateOp);
+  HANDLE(DriveOp);
   HANDLE(DomainDefineOp);
   HANDLE(ForceOp);
   HANDLE(PrintFOp);
@@ -332,6 +335,7 @@ public:
   HANDLE(MatchOp);
   HANDLE(ViewIntrinsicOp);
   HANDLE(BindOp);
+  HANDLE(XMRAssignOp);
 
 #undef HANDLE
 };
@@ -346,7 +350,7 @@ public:
     return TypeSwitch<Operation *, ResultType>(op)
         .template Case<InstanceOp, InstanceChoiceOp, ObjectOp, ObjectCreateOp,
                        MemOp, NodeOp, RegOp, RegResetOp, WireOp, VerbatimWireOp,
-                       ContractOp, DomainCreateOp, RegistryCreateOp>(
+                       ContractOp, DomainCreateOp, RegistryCreateOp, SocketOp>(
             [&](auto opNode) -> ResultType {
               return thisCast->visitDecl(opNode, args...);
             })
@@ -385,6 +389,7 @@ public:
   HANDLE(ContractOp);
   HANDLE(DomainCreateOp);
   HANDLE(RegistryCreateOp);
+  HANDLE(SocketOp);
 #undef HANDLE
 };
 

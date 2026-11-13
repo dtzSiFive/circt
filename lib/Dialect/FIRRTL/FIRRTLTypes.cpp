@@ -157,6 +157,13 @@ static LogicalResult customTypePrinter(Type type, AsmPrinter &os) {
           os << ", " << layer;
         os << '>';
       })
+      .Case<SocketType>([&](SocketType socketType) {
+        os << "socket<";
+        printNestedType(socketType.getType(), os);
+        if (auto layer = socketType.getLayer())
+          os << ", " << layer;
+        os << '>';
+      })
       .Case<LHSType>([&](LHSType lhstype) {
         os << "lhs<";
         printNestedType(lhstype.getType(), os);
@@ -487,6 +494,25 @@ static OptionalParseResult customTypeParser(AsmParser &parser, StringRef name,
       return failure();
 
     return result = RefType::get(type, false, layer), success();
+  }
+  if (name == "socket") {
+    FIRRTLBaseType type;
+    SymbolRefAttr layer;
+    if (parser.parseLess() || parseNestedBaseType(type, parser))
+      return failure();
+    if (parser.parseOptionalComma().succeeded())
+      if (parser.parseOptionalAttribute(layer).value())
+        return parser.emitError(parser.getNameLoc(),
+                                "expected symbol reference");
+    if (parser.parseGreater())
+      return failure();
+
+    if (failed(SocketType::verify(
+            [&]() { return parser.emitError(parser.getNameLoc()); }, type,
+            layer)))
+      return failure();
+
+    return result = SocketType::get(type, layer), success();
   }
   if (name == "lhs") {
     FIRRTLType type;
@@ -872,7 +898,7 @@ RecursiveTypeProperties FIRRTLType::getRecursiveTypeProperties() const {
             false, static_cast<bool>(type.getColor())};
       })
       .Case<BundleType, FVectorType, FEnumType, OpenBundleType, OpenVectorType,
-            RefType, BaseTypeAliasType>(
+            RefType, SocketType, BaseTypeAliasType>(
           [](auto type) { return type.getRecursiveTypeProperties(); })
       .Case<PropertyType>([](auto type) {
         return RecursiveTypeProperties{true,  false, false, false,
@@ -1512,6 +1538,8 @@ bool firrtl::hasZeroBitWidth(FIRRTLType type) {
         return firrtl::getBitWidth(groundType).value_or(0) == 0;
       })
       .Case<RefType>([](auto ref) { return hasZeroBitWidth(ref.getType()); })
+      .Case<SocketType>(
+          [](auto socket) { return hasZeroBitWidth(socket.getType()); })
       .Default([](auto) { return false; });
 }
 // NOLINTEND(misc-no-recursion)
@@ -2506,6 +2534,9 @@ OpenBundleType::verify(function_ref<InFlightDiagnostic()> emitErrorFn,
     if (type_isa<DomainType>(element.type))
       return emitErrorFn() << "bundle element " << element.name
                            << " cannot have a domain type";
+    if (type_isa<SocketType>(element.type))
+      return emitErrorFn() << "bundle element " << element.name
+                           << " cannot have a socket type";
   }
 
   return success();
@@ -2788,6 +2819,8 @@ OpenVectorType::verify(function_ref<InFlightDiagnostic()> emitErrorFn,
     return emitErrorFn() << "vector cannot have a left-hand side type";
   if (type_isa<DomainType>(elementType))
     return emitErrorFn() << "vector cannot have a domain type";
+  if (type_isa<SocketType>(elementType))
+    return emitErrorFn() << "vector cannot have a socket type";
   return success();
 }
 
@@ -3225,6 +3258,70 @@ RecursiveTypeProperties RefType::getRecursiveTypeProperties() const {
   auto rtp = getType().getRecursiveTypeProperties();
   rtp.containsReference = true;
   // References are not "passive", per FIRRTL spec.
+  rtp.isPassive = false;
+  return rtp;
+}
+
+//===----------------------------------------------------------------------===//
+// SocketType
+//===----------------------------------------------------------------------===//
+
+auto SocketType::get(FIRRTLBaseType type, SymbolRefAttr layer) -> SocketType {
+  // A color on the element and the layer parameter say the same thing: the
+  // builds the socket's target exists in.  Fold the element's color into the
+  // parameter so that each meaning has exactly one type.  Incomparable colors
+  // have no join and are left for the verifier to reject.
+  if (type.containsColor())
+    if (auto ceil = getCeilColor(type))
+      if (auto joined = joinColors(layer, *ceil)) {
+        layer = *joined;
+        type = type.getAllColorDroppedType();
+      }
+  return Base::get(type.getContext(), type, layer);
+}
+
+auto SocketType::verify(function_ref<InFlightDiagnostic()> emitErrorFn,
+                        FIRRTLBaseType type, SymbolRefAttr layer)
+    -> LogicalResult {
+  // A socket is a colored input lowered, so it exists where its color does.
+  if (!layer && !type.containsColor())
+    return emitErrorFn() << "socket type must carry a layer color";
+  if (!type.isPassive())
+    return emitErrorFn() << "socket element type must be passive";
+  // Sockets are ground-typed only: no aggregates.
+  if (!type.isGround())
+    return emitErrorFn() << "socket element type must be a ground type; "
+                            "sockets do not carry aggregates";
+  // Analog is attach/multi-driver semantics, which contradicts the
+  // socket's exactly-one-driver contract.
+  if (type_isa<AnalogType>(type))
+    return emitErrorFn() << "socket element type cannot be analog; analog "
+                            "is multi-driver, a socket has exactly one "
+                            "driver";
+  // Sockets are made after width and reset inference.
+  if (type.hasUninferredWidth() || type.hasUninferredReset())
+    return emitErrorFn() << "socket element type must be fully inferred";
+  // The element's color and the layer parameter both say where the target
+  // exists, and SocketType::get folds the first into the second.  They must
+  // lie on one path of the layer tree for that join to exist.
+  if (type.containsColor()) {
+    auto ceil = getCeilColor(type);
+    if (!ceil || !joinColors(layer, *ceil))
+      return emitErrorFn() << "socket layer " << layer
+                           << " is incomparable with the layer color of its "
+                              "element "
+                           << type;
+  }
+  // Sockets are made after DropConst.
+  if (type.containsConst())
+    return emitErrorFn() << "socket element type cannot be const";
+  return success();
+}
+
+RecursiveTypeProperties SocketType::getRecursiveTypeProperties() const {
+  auto rtp = getType().getRecursiveTypeProperties();
+  // A socket is not a reference: it observes nothing, it is a driver
+  // obligation.  Deliberately distinct from RefType's containsReference.
   rtp.isPassive = false;
   return rtp;
 }
