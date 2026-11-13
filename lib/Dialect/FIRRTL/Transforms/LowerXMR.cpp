@@ -58,6 +58,29 @@ using hw::InnerRefAttr;
 /// and Top.Foo.xmr_wire and Top.Zoo.Foo.xmr_wire for different instance paths
 /// that exist in the circuit.
 
+/// Sockets ride this pass alongside probes.  A capability is a probe
+/// pointing the other way: the analysis below computes, for a socket
+/// exactly as for a probe, the one place the wrapper's chain terminates
+/// and the path to reach it.  Only the leaves differ -- a probe's chain
+/// ends at a `ref.send` naming a value that already exists and a
+/// `ref.resolve` that reads it, a socket's at a `firrtl.socket` whose
+/// target must be materialized and a `firrtl.drive` that writes it.
+///
+/// A socket is colored, so its target must not exist in builds where its
+/// layer is off, and that is exactly the property an XMR into layer
+/// collateral has.
+
+/// The element type behind a probe or a capability.  The two wrappers
+/// differ in which way the value travels, which most of this pass does
+/// not need to know; where it does, it asks for the wrapper directly.
+static FIRRTLBaseType getRefOrSocketElement(Type type) {
+  if (auto refType = type_dyn_cast<RefType>(type))
+    return refType.getType();
+  if (auto socketType = type_dyn_cast<SocketType>(type))
+    return socketType.getType();
+  return {};
+}
+
 namespace {
 struct XMRNode {
   using NextNodeOnPath = std::optional<size_t>;
@@ -143,6 +166,7 @@ class LowerXMRPass : public circt::firrtl::impl::LowerXMRBase<LowerXMRPass> {
     SmallVector<RefResolveOp> resolveOps;
     SmallVector<RefSubOp> indexingOps;
     SmallVector<Operation *> forceAndReleaseOps;
+    SmallVector<DriveOp> driveOps;
     // The dataflow function, that propagates the reachable RefSendOp across
     // RefType Ops.
     auto transferFunc = [&](Operation *op) -> LogicalResult {
@@ -270,6 +294,26 @@ class LowerXMRPass : public circt::firrtl::impl::LowerXMRBase<LowerXMRPass> {
           })
           .Case<InstanceOp>(
               [&](auto inst) { return handleInstanceOp(inst, instanceGraph); })
+          .Case<SocketOp>(
+              [&](SocketOp socket) { return handleSocketOp(socket); })
+          .Case<SocketDelegateOp>([&](SocketDelegateOp fwd) {
+            // Delegation routes the capability without observing it, so
+            // it unifies its two sides exactly as `ref.define` does.
+            // The counter-flow the op documents costs nothing here: this
+            // pass propagates which target a wrapper names, and that is
+            // the same fact read from either end.
+            markForRemoval(fwd);
+            if (!isZeroWidth(fwd.getDest().getType().getType()))
+              dataFlowClasses->unionSets(fwd.getSrc(), fwd.getDest());
+            return success();
+          })
+          .Case<DriveOp>([&](DriveOp drive) {
+            // Deferred like force and release: the claim needs the whole
+            // path resolved, which is only settled once every module has
+            // been walked.
+            driveOps.push_back(drive);
+            return success();
+          })
           .Case<FConnectLike>([&](FConnectLike connect) {
             // Ignore BaseType.
             if (!isa<RefType>(connect.getSrc().getType()))
@@ -326,8 +370,11 @@ class LowerXMRPass : public circt::firrtl::impl::LowerXMRBase<LowerXMRPass> {
             return success();
           })
           .Case<Forceable>([&](Forceable op) {
-            // Handle declarations containing refs as "data".
-            if (type_isa<RefType>(op.getDataRaw().getType())) {
+            // Handle declarations containing refs as "data".  A socket-typed
+            // wire is the same kind of declaration: a hop in a capability's
+            // route, which the Inliner leaves for an inlined socket port
+            // and which the delegate into it has already unified.
+            if (type_isa<RefType, SocketType>(op.getDataRaw().getType())) {
               markForRemoval(op);
               return success();
             }
@@ -405,10 +452,10 @@ class LowerXMRPass : public circt::firrtl::impl::LowerXMRBase<LowerXMRPass> {
         }
       }
 
-      // Record all the RefType ports to be removed later.
+      // Record all the wrapper-typed ports to be removed later.
       size_t numPorts = module.getNumPorts();
       for (size_t portNum = 0; portNum < numPorts; ++portNum)
-        if (isa<RefType>(module.getPortType(portNum)))
+        if (isa<RefType, SocketType>(module.getPortType(portNum)))
           setPortToRemove(module, portNum, numPorts);
 
       return success();
@@ -438,6 +485,9 @@ class LowerXMRPass : public circt::firrtl::impl::LowerXMRBase<LowerXMRPass> {
         return signalPassFailure();
     for (auto *op : forceAndReleaseOps)
       if (failed(handleForceReleaseOp(op)))
+        return signalPassFailure();
+    for (auto drive : driveOps)
+      if (failed(handleDriveOp(drive)))
         return signalPassFailure();
     for (auto module : publicModules) {
       if (failed(handlePublicModuleRefPorts(module)))
@@ -474,8 +524,10 @@ class LowerXMRPass : public circt::firrtl::impl::LowerXMRBase<LowerXMRPass> {
                                               "_" + mod.getPortName(portIndex));
   }
 
-  LogicalResult resolveReferencePath(mlir::TypedValue<RefType> refVal,
-                                     ImplicitLocOpBuilder builder,
+  /// Resolve the path to what `refVal` names.  Takes any wrapper value,
+  /// probe or capability: the path is a property of the chain, not of
+  /// which way the value travels along it.
+  LogicalResult resolveReferencePath(Value refVal, ImplicitLocOpBuilder builder,
                                      mlir::FlatSymbolRefAttr &ref,
                                      SmallString<128> &stringLeaf) {
     assert(stringLeaf.empty());
@@ -547,8 +599,7 @@ class LowerXMRPass : public circt::firrtl::impl::LowerXMRBase<LowerXMRPass> {
     return success();
   }
 
-  LogicalResult resolveReference(mlir::TypedValue<RefType> refVal,
-                                 ImplicitLocOpBuilder &builder,
+  LogicalResult resolveReference(Value refVal, ImplicitLocOpBuilder &builder,
                                  FlatSymbolRefAttr &ref, StringAttr &xmrAttr) {
     auto remoteOpPath = getRemoteRefSend(refVal);
     if (!remoteOpPath)
@@ -591,6 +642,129 @@ class LowerXMRPass : public circt::firrtl::impl::LowerXMRBase<LowerXMRPass> {
         .Default([](auto *op) {
           return op->emitError("unexpected operation kind");
         });
+  }
+
+  /// Materialize a colored socket's target, and register it as what the
+  /// capability names.
+  ///
+  /// This is the write side's `ref.send`, with the one asymmetry that
+  /// matters: a probe names a value that already exists, while a
+  /// socket's target does not exist until this pass creates it.  Where
+  /// it is created is the whole contract -- inside a layer block of the
+  /// socket's color, so LowerLayers files it in that layer's collateral
+  /// and a build with the layer off contains neither the target nor its
+  /// driver.
+  LogicalResult handleSocketOp(SocketOp socket) {
+    auto socketType = socket.getCap().getType();
+    auto layer = socketType.getLayer();
+
+    // The socket's color has already confined every read of the data
+    // result to a layer block of that color, so one of those blocks is
+    // where the wire must go to dominate them.  Reads spread over
+    // sibling blocks would need one block chosen and the rest rewritten,
+    // which is a layer-merging job and not this pass's.
+    //
+    // A socket declared in a layer block exists where that block does, and
+    // the op verifier holds the block and the type's color to one path of
+    // the layer tree.  When the block is at least as deep as the color, the
+    // target belongs right there: the block encloses every read, and an
+    // outer block of the type's color would let the target outlive the
+    // socket.  Creating another block of the same layer inside it would
+    // nest a layer in itself.
+    LayerBlockOp block = dyn_cast<LayerBlockOp>(socket->getParentOp());
+    if (block && !isColorAtMost(layer, block.getLayerName()))
+      block = {};
+    bool inOwnBlock = static_cast<bool>(block);
+
+    // A module that enables the color exists only where the color does, so
+    // in it the target needs no block: it stands where the socket does,
+    // which dominates every read, at module level or in a block.
+    auto module = socket->getParentOfType<FModuleOp>();
+    bool moduleEnables = llvm::any_of(
+        module.getLayersAttr().getAsRange<SymbolRefAttr>(),
+        [&](SymbolRefAttr enabled) { return isColorAtMost(layer, enabled); });
+    bool inPlace = !inOwnBlock && moduleEnables;
+
+    for (auto *user : socket.getData().getUsers()) {
+      if (inOwnBlock || inPlace)
+        break;
+      auto candidate = user->getParentOfType<LayerBlockOp>();
+      while (candidate && candidate.getLayerName() != layer)
+        candidate = candidate->getParentOfType<LayerBlockOp>();
+      if (!candidate)
+        return user->emitError("reads a socket colored ")
+               << layer << " from outside a layer block of that color";
+      if (!block)
+        block = candidate;
+      else if (block != candidate)
+        return socket.emitOpError("is read from more than one layer block of "
+                                  "its color; merge the layer blocks first");
+    }
+
+    ImplicitLocOpBuilder builder(socket.getLoc(), socket);
+    if (inPlace) {
+      // The builder already stands at the socket.
+    } else if (!block) {
+      // Nothing reads the target.  It still gets a block: the claim is
+      // owed a place to land, and the disabled build must not be where
+      // it lands.  A nested layer's block sits in its parent's, so build
+      // the levels the socket is not already inside, outermost first.
+      builder.setInsertionPointAfter(socket);
+      auto parentBlock = dyn_cast<LayerBlockOp>(socket->getParentOp());
+      size_t have =
+          parentBlock
+              ? parentBlock.getLayerName().getNestedReferences().size() + 1
+              : 0;
+      auto nested = layer.getNestedReferences();
+      for (size_t k = have; k <= nested.size(); ++k) {
+        block = LayerBlockOp::create(
+            builder,
+            SymbolRefAttr::get(layer.getRootReference(), nested.take_front(k)));
+        block->getRegion(0).push_back(new Block());
+        builder.setInsertionPointToStart(block.getBody());
+      }
+    }
+
+    if (!inPlace)
+      builder.setInsertionPointToStart(block.getBody());
+    builder.setLoc(socket.getLoc());
+    auto wire = WireOp::create(builder, socket.getData().getType(),
+                               socket.getName(), socket.getNameKind(),
+                               socket.getAnnotations().getValue());
+    // Its one driver is the assign the claim becomes, through a path.
+    // Say so, so that lowering does not seed it with a second one.
+    wire->setAttr(xmrDrivenAttrName, builder.getUnitAttr());
+    socket.getData().replaceAllUsesWith(wire.getData());
+
+    if (!isZeroWidth(socketType.getType()))
+      addReachingSendsEntry(socket.getCap(),
+                            getInnerRefTo(wire.getOperation()));
+    markForRemoval(socket);
+    return success();
+  }
+
+  /// Replace a drive with an assign against the resolved path.
+  ///
+  /// The mirror of `handleRefResolve`, down to reusing its resolution:
+  /// the claim and the read agree on where the target is and disagree
+  /// only on what they do when they get there.
+  LogicalResult handleDriveOp(DriveOp drive) {
+    if (isZeroWidth(drive.getDest().getType().getType())) {
+      // Nothing to assign, and handleSocketOp registered no target to
+      // assign it to.
+      drive.erase();
+      return success();
+    }
+
+    ImplicitLocOpBuilder builder(drive.getLoc(), drive);
+    FlatSymbolRefAttr ref;
+    StringAttr str;
+    if (failed(resolveReference(drive.getDest(), builder, ref, str)))
+      return failure();
+
+    XMRAssignOp::create(builder, ref, drive.getSrc(), str);
+    drive.erase();
+    return success();
   }
 
   // Replace the RefResolveOp with verbatim op representing the XMR.
@@ -661,15 +835,17 @@ class LowerXMRPass : public circt::firrtl::impl::LowerXMRBase<LowerXMRPass> {
     for (size_t portNum = 0, numPorts = inst.getNumResults();
          portNum < numPorts; ++portNum) {
       auto instanceResult = inst.getResult(portNum);
-      if (!isa<RefType>(instanceResult.getType()))
+      auto element = getRefOrSocketElement(instanceResult.getType());
+      if (!element)
         continue;
       if (!refMod)
         return inst.emitOpError("cannot lower ext modules with RefType ports");
-      // Reference ports must be removed.
+      // Wrapper ports must be removed.
       setPortToRemove(inst, portNum, numPorts);
-      // Drop the dead-instance-ports.
-      if (instanceResult.use_empty() ||
-          isZeroWidth(type_cast<RefType>(instanceResult.getType()).getType()))
+      // Drop the dead-instance-ports.  A dead capability port drops with
+      // them: nothing reads the target it names, so no build observes
+      // the driver it was owed.
+      if (instanceResult.use_empty() || isZeroWidth(element))
         continue;
       auto refModuleArg = refMod.getArgument(portNum);
       if (inst.getPortDirection(portNum) == Direction::Out) {
@@ -710,12 +886,11 @@ class LowerXMRPass : public circt::firrtl::impl::LowerXMRBase<LowerXMRPass> {
         ImplicitLocOpBuilder::atBlockBegin(module.getLoc(), body);
     for (size_t portIndex = 0, numPorts = module.getNumPorts();
          portIndex != numPorts; ++portIndex) {
-      auto refType = type_dyn_cast<RefType>(module.getPortType(portIndex));
-      if (!refType || isZeroWidth(refType.getType()) ||
+      auto element = getRefOrSocketElement(module.getPortType(portIndex));
+      if (!element || isZeroWidth(element) ||
           module.getPortDirection(portIndex) != Direction::Out)
         continue;
-      auto portValue =
-          cast<mlir::TypedValue<RefType>>(module.getArgument(portIndex));
+      auto portValue = module.getArgument(portIndex);
       mlir::FlatSymbolRefAttr ref;
       SmallString<128> stringLeaf;
       if (failed(resolveReferencePath(portValue, declBuilder, ref, stringLeaf)))
