@@ -738,6 +738,27 @@ def CheckColorPreservation : Pass<"firrtl-check-color-preservation",
   }];
 }
 
+def LowerColoredPorts : Pass<"firrtl-lower-colored-ports", "firrtl::CircuitOp"> {
+  let summary = "Realize colored ports as probes and sockets (experimental)";
+  let description = [{
+    A colored output port becomes an output probe of its color, defined in
+    the child from a color-dropped wire in a layerblock of the color and read
+    in the parent with `ref.resolve` in a layerblock of the color.  A colored
+    input port becomes an output socket of its color, declared in the child
+    in a layerblock of the color and driven in the parent in a layerblock of
+    the color.  The old port and each old instance result are replaced by a
+    colored proxy wire, so LowerColors lowers the colored hardware around
+    them as before, and SpecializeLayers and LowerXMR realize the probe and
+    the socket per layer configuration.
+
+    Experimental.  Handles a port whose type is one ground leaf with one
+    color, on a private module, with no symbol and no annotation; anything
+    else is left for LowerColors to refuse.  Refuses an instance choice of a
+    module with such a port.  Run after ExpandWhens and immediately before
+    LowerColors.
+  }];
+}
+
 def LowerColors : Pass<"firrtl-lower-colors", "firrtl::FModuleOp"> {
   let summary = "Lower colored hardware into layerblocks";
   let description = [{
