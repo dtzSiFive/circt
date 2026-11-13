@@ -145,6 +145,15 @@ LogicalResult firtool::populateCHIRRTLToLowFIRRTL(mlir::PassManager &pm,
   if (opt.shouldStripDomain())
     pm.nest<firrtl::CircuitOp>().addPass(firrtl::createStripDomains());
 
+  // LowerColors compiles the declared surface of colored hardware into the
+  // placement surface, and it must run BEFORE SpecializeLayers.
+  // SpecializeLayers can rewrite or null the layer of a probe type, but
+  // deleting a colored field from a bundle is a different operation: the bundle
+  // changes shape, every subfield past it shifts, and signatures change.
+  // Running LowerColors first means SpecializeLayers never sees a colored type.
+  pm.nest<firrtl::CircuitOp>().nest<firrtl::FModuleOp>().addPass(
+      firrtl::createLowerColors());
+
   pm.addNestedPass<firrtl::CircuitOp>(firrtl::createCheckCombLoops());
 
   // Must run this pass after all diagnostic passes have run, otherwise it can
