@@ -145,6 +145,11 @@ LogicalResult firtool::populateCHIRRTLToLowFIRRTL(mlir::PassManager &pm,
   if (opt.shouldStripDomain())
     pm.nest<firrtl::CircuitOp>().addPass(firrtl::createStripDomains());
 
+  // Check for combinational loops before colored hardware is lowered.  A
+  // colored port is still an ordinary port here, so a loop through one is
+  // found, and reported in the names the program uses.
+  pm.addNestedPass<firrtl::CircuitOp>(firrtl::createCheckCombLoops());
+
   // LowerColors compiles the declared surface of colored hardware into the
   // placement surface, and it must run BEFORE SpecializeLayers.
   // SpecializeLayers can rewrite or null the layer of a probe type, but
@@ -167,8 +172,6 @@ LogicalResult firtool::populateCHIRRTLToLowFIRRTL(mlir::PassManager &pm,
       firrtl::createCheckSocketCoverage());
   pm.nest<firrtl::CircuitOp>().nest<firrtl::FModuleOp>().addPass(
       firrtl::createLowerColors());
-
-  pm.addNestedPass<firrtl::CircuitOp>(firrtl::createCheckCombLoops());
 
   // Must run this pass after all diagnostic passes have run, otherwise it can
   // hide errors.
