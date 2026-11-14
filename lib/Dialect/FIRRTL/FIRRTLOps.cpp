@@ -4607,6 +4607,24 @@ static LogicalResult checkConnectFlow(Operation *connect) {
   return success();
 }
 
+/// Return the declaration that `value` is a part of, and the field of it
+/// selected before any subaccess.  Subfields and subindices are walked
+/// through, and a subaccess is stepped over to the vector it indexes, since
+/// what it selects is an element of that vector.  If `accesses` is given, each
+/// subaccess stepped over is added to it, the one nearest to `value` first,
+/// with the field selected within the element it accesses.
+static FieldRef getDeclarationRef(
+    Value value, FieldRefCache &refs,
+    SmallVectorImpl<std::pair<SubaccessOp, unsigned>> *accesses = nullptr) {
+  auto ref = refs.getFieldRefFromValue(value);
+  while (auto subaccess = ref.getValue().getDefiningOp<SubaccessOp>()) {
+    if (accesses)
+      accesses->push_back({subaccess, ref.getFieldID()});
+    ref = refs.getFieldRefFromValue(subaccess.getInput());
+  }
+  return ref;
+}
+
 // NOLINTBEGIN(misc-no-recursion)
 /// Checks if the type has any 'const' leaf elements . If `isFlip` is `true`,
 /// the `const` leaf is not considered to be driven.
@@ -4840,17 +4858,13 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
     SymbolRefAttr context;
   };
   LogicalResult sideResult = success();
+  FieldRefCache refs;
   auto sideOf = [&](Value value, bool isSink) -> Side {
     // Each subaccess on the way to the declaration, with the field written
     // within the element it selects.
     SmallVector<std::pair<SubaccessOp, unsigned>, 2> accesses;
-    auto ref = getFieldRefFromValue(value);
+    auto ref = getDeclarationRef(value, refs, &accesses);
     auto root = ref.getValue();
-    while (auto subaccess = root.getDefiningOp<SubaccessOp>()) {
-      accesses.push_back({subaccess, ref.getFieldID()});
-      ref = getFieldRefFromValue(subaccess.getInput());
-      root = ref.getValue();
-    }
     auto *decl = root.getDefiningOp();
     auto region = decl ? getRegionColor(decl) : SymbolRefAttr();
     if (!isSink)
@@ -8236,11 +8250,7 @@ LogicalResult LayerBlockOp::verify() {
 
   // Find the underlying declaration containing a value.
   auto getDeclaration = [&](Value value) {
-    // Alternate chasing static and dynamic indexing operation kinds.
-    auto ref = fieldRefCache.getFieldRefFromValue(value);
-    while (auto subaccess = ref.getValue().getDefiningOp<SubaccessOp>())
-      ref = fieldRefCache.getFieldRefFromValue(subaccess.getInput());
-    return ref;
+    return getDeclarationRef(value, fieldRefCache);
   };
 
   auto result = getBody(0)->walk<mlir::WalkOrder::PreOrder>(

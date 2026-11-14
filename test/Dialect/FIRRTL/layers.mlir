@@ -66,6 +66,18 @@ firrtl.circuit "Test" {
     }
   }
 
+  // A chain of subfields and subaccesses may drive a declaration made in the
+  // same layer block.
+  firrtl.module @ConnectThroughIndexChain(in %i : !firrtl.uint<1>) {
+    firrtl.layerblock @A {
+      %a = firrtl.wire : !firrtl.uint<1>
+      %b = firrtl.wire : !firrtl.bundle<v: vector<uint<1>, 2>>
+      %b_v = firrtl.subfield %b[v] : !firrtl.bundle<v: vector<uint<1>, 2>>
+      %b_v_i = firrtl.subaccess %b_v[%i] : !firrtl.vector<uint<1>, 2>, !firrtl.uint<1>
+      firrtl.matchingconnect %b_v_i, %a : !firrtl.uint<1>
+    }
+  }
+
   //===--------------------------------------------------------------------===//
   // Attach Tests
   //===--------------------------------------------------------------------===//

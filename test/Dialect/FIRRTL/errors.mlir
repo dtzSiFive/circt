@@ -2150,6 +2150,99 @@ firrtl.circuit "LayerBlockDrivesSinksOutsideSubaccess" {
 
 // -----
 
+// The same through a subaccess of a subfield.
+firrtl.circuit "LayerBlockDrivesSinksOutsideSubaccessOfSubfield" {
+  firrtl.layer @A bind {}
+  firrtl.module @LayerBlockDrivesSinksOutsideSubaccessOfSubfield(in %a : !firrtl.uint<1>, in %i : !firrtl.uint<1>) {
+    // expected-note @below {{destination is defined here}}
+    %b = firrtl.wire : !firrtl.bundle<v: vector<uint<1>, 2>>
+    // expected-note @below {{enclosing layer block is defined here}}
+    firrtl.layerblock @A {
+      %b_v = firrtl.subfield %b[v] : !firrtl.bundle<v: vector<uint<1>, 2>>
+      %b_v_i = firrtl.subaccess %b_v[%i] : !firrtl.vector<uint<1>, 2>, !firrtl.uint<1>
+      // expected-error @below {{'firrtl.matchingconnect' op connects to a destination which is defined outside its enclosing layer block}}
+      firrtl.matchingconnect %b_v_i, %a : !firrtl.uint<1>
+    }
+  }
+}
+
+// -----
+
+// The same through a subfield of a subaccess.
+firrtl.circuit "LayerBlockDrivesSinksOutsideSubfieldOfSubaccess" {
+  firrtl.layer @A bind {}
+  firrtl.module @LayerBlockDrivesSinksOutsideSubfieldOfSubaccess(in %a : !firrtl.uint<1>, in %i : !firrtl.uint<1>) {
+    // expected-note @below {{destination is defined here}}
+    %b = firrtl.wire : !firrtl.vector<bundle<x: uint<1>>, 2>
+    // expected-note @below {{enclosing layer block is defined here}}
+    firrtl.layerblock @A {
+      %b_i = firrtl.subaccess %b[%i] : !firrtl.vector<bundle<x: uint<1>>, 2>, !firrtl.uint<1>
+      %b_i_x = firrtl.subfield %b_i[x] : !firrtl.bundle<x: uint<1>>
+      // expected-error @below {{'firrtl.matchingconnect' op connects to a destination which is defined outside its enclosing layer block}}
+      firrtl.matchingconnect %b_i_x, %a : !firrtl.uint<1>
+    }
+  }
+}
+
+// -----
+
+// The same through a subaccess of a subaccess.
+firrtl.circuit "LayerBlockDrivesSinksOutsideSubaccessOfSubaccess" {
+  firrtl.layer @A bind {}
+  firrtl.module @LayerBlockDrivesSinksOutsideSubaccessOfSubaccess(in %a : !firrtl.uint<1>, in %i : !firrtl.uint<1>) {
+    // expected-note @below {{destination is defined here}}
+    %b = firrtl.wire : !firrtl.vector<vector<uint<1>, 2>, 2>
+    // expected-note @below {{enclosing layer block is defined here}}
+    firrtl.layerblock @A {
+      %b_i = firrtl.subaccess %b[%i] : !firrtl.vector<vector<uint<1>, 2>, 2>, !firrtl.uint<1>
+      %b_i_i = firrtl.subaccess %b_i[%i] : !firrtl.vector<uint<1>, 2>, !firrtl.uint<1>
+      // expected-error @below {{'firrtl.matchingconnect' op connects to a destination which is defined outside its enclosing layer block}}
+      firrtl.matchingconnect %b_i_i, %a : !firrtl.uint<1>
+    }
+  }
+}
+
+// -----
+
+// The same through a longer mix of subfields, subindices and subaccesses.
+firrtl.circuit "LayerBlockDrivesSinksOutsideIndexChain" {
+  firrtl.layer @A bind {}
+  firrtl.module @LayerBlockDrivesSinksOutsideIndexChain(in %a : !firrtl.uint<1>, in %i : !firrtl.uint<1>) {
+    // expected-note @below {{destination is defined here}}
+    %b = firrtl.wire : !firrtl.bundle<v: vector<vector<vector<uint<1>, 2>, 2>, 2>>
+    // expected-note @below {{enclosing layer block is defined here}}
+    firrtl.layerblock @A {
+      %0 = firrtl.subfield %b[v] : !firrtl.bundle<v: vector<vector<vector<uint<1>, 2>, 2>, 2>>
+      %1 = firrtl.subaccess %0[%i] : !firrtl.vector<vector<vector<uint<1>, 2>, 2>, 2>, !firrtl.uint<1>
+      %2 = firrtl.subindex %1[1] : !firrtl.vector<vector<uint<1>, 2>, 2>
+      %3 = firrtl.subaccess %2[%i] : !firrtl.vector<uint<1>, 2>, !firrtl.uint<1>
+      // expected-error @below {{'firrtl.matchingconnect' op connects to a destination which is defined outside its enclosing layer block}}
+      firrtl.matchingconnect %3, %a : !firrtl.uint<1>
+    }
+  }
+}
+
+// -----
+
+// The same through a subaccess whose input is a subfield taken outside the
+// layer block.
+firrtl.circuit "LayerBlockDrivesSinksOutsideSubaccessOfOutsideSubfield" {
+  firrtl.layer @A bind {}
+  firrtl.module @LayerBlockDrivesSinksOutsideSubaccessOfOutsideSubfield(in %a : !firrtl.uint<1>, in %i : !firrtl.uint<1>) {
+    // expected-note @below {{destination is defined here}}
+    %b = firrtl.wire : !firrtl.bundle<v: vector<uint<1>, 2>>
+    %b_v = firrtl.subfield %b[v] : !firrtl.bundle<v: vector<uint<1>, 2>>
+    // expected-note @below {{enclosing layer block is defined here}}
+    firrtl.layerblock @A {
+      %b_v_i = firrtl.subaccess %b_v[%i] : !firrtl.vector<uint<1>, 2>, !firrtl.uint<1>
+      // expected-error @below {{'firrtl.matchingconnect' op connects to a destination which is defined outside its enclosing layer block}}
+      firrtl.matchingconnect %b_v_i, %a : !firrtl.uint<1>
+    }
+  }
+}
+
+// -----
+
 // A layer block may not attach to an analog declared outside the layer block.
 firrtl.circuit "LayerBlockAttachesOutside" {
   firrtl.layer @A bind {}
