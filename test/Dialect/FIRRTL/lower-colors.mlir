@@ -253,6 +253,28 @@ firrtl.circuit "Top" {
     %c = firrtl.wire sym @keep {annotations = [{class = "my.Anno"}]} : !firrtl.colored<uint<8>, @DV>
   }
 
+  // A memory whose data has one color moves whole into the block of that
+  // color, with its ports, as a register does.  It keeps its name, which the
+  // modules it is lowered to are named after.
+  // CHECK-LABEL: firrtl.module @Memory
+  // CHECK-NEXT:    firrtl.layerblock @DV {
+  // CHECK-NEXT:      %m_r = firrtl.mem {{.*}}name = "m"{{.*}} : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
+  // CHECK-NEXT:      %[[A:.+]] = firrtl.subfield %m_r[addr]
+  // CHECK-NEXT:      firrtl.connect %[[A]], %a
+  // CHECK:           %[[D:.+]] = firrtl.subfield %m_r[data]
+  // CHECK-NEXT:      %n_DV = firrtl.node %[[D]] : !firrtl.uint<8>
+  firrtl.module @Memory(in %clock: !firrtl.clock, in %a: !firrtl.uint<2>, in %en: !firrtl.uint<1>) {
+    %m_r = firrtl.mem Undefined {depth = 4 : i64, name = "m", portNames = ["r"], readLatency = 1 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: colored<uint<2>, @DV>, en: colored<uint<1>, @DV>, clk: colored<clock, @DV>, data flip: colored<uint<8>, @DV>>
+    %0 = firrtl.subfield %m_r[addr] : !firrtl.bundle<addr: colored<uint<2>, @DV>, en: colored<uint<1>, @DV>, clk: colored<clock, @DV>, data flip: colored<uint<8>, @DV>>
+    firrtl.connect %0, %a : !firrtl.colored<uint<2>, @DV>, !firrtl.uint<2>
+    %1 = firrtl.subfield %m_r[en] : !firrtl.bundle<addr: colored<uint<2>, @DV>, en: colored<uint<1>, @DV>, clk: colored<clock, @DV>, data flip: colored<uint<8>, @DV>>
+    firrtl.connect %1, %en : !firrtl.colored<uint<1>, @DV>, !firrtl.uint<1>
+    %2 = firrtl.subfield %m_r[clk] : !firrtl.bundle<addr: colored<uint<2>, @DV>, en: colored<uint<1>, @DV>, clk: colored<clock, @DV>, data flip: colored<uint<8>, @DV>>
+    firrtl.connect %2, %clock : !firrtl.colored<clock, @DV>, !firrtl.clock
+    %3 = firrtl.subfield %m_r[data] : !firrtl.bundle<addr: colored<uint<2>, @DV>, en: colored<uint<1>, @DV>, clk: colored<clock, @DV>, data flip: colored<uint<8>, @DV>>
+    %n = firrtl.node %3 : !firrtl.colored<uint<8>, @DV>
+  }
+
   // An expression moved into a layerblock takes what reads it along: a
   // statement, and a node.
   // CHECK-LABEL: firrtl.module @Expression

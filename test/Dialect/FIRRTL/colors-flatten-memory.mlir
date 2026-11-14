@@ -1,8 +1,7 @@
 // RUN: circt-opt -pass-pipeline='builtin.module(firrtl.circuit(firrtl.module(firrtl-flatten-memory)))' %s | FileCheck %s
 
 // FlattenMemory packs every leaf of a memory's data into one word, and a word
-// has one color, so a memory holding colored data keeps its shape for the
-// color lowering to deal with.
+// has one color, so a memory whose data has several colors keeps its shape.
 firrtl.circuit "Mixed" {
   firrtl.layer @DV bind {}
 
@@ -24,10 +23,11 @@ firrtl.circuit "Mixed" {
     firrtl.matchingconnect %o, %rx : !firrtl.uint<8>
   }
 
-  // A memory whose every leaf has the same color is left alone too.
+  // A memory whose every leaf has the same color is packed into a word of that
+  // color.
   // CHECK-LABEL: firrtl.module @AllColored
-  // CHECK-NOT: firrtl.bitcast
-  // CHECK: firrtl.mem {{.*}} data flip: bundle<x: colored<uint<8>, @DV>, y: colored<uint<8>, @DV>>>
+  // CHECK: firrtl.mem {{.*}} : !firrtl.bundle<addr: colored<uint<4>, @DV>, en: colored<uint<1>, @DV>, clk: colored<clock, @DV>, data flip: colored<uint<16>, @DV>>
+  // CHECK: firrtl.bitcast {{.*}} : (!firrtl.colored<uint<16>, @DV>) -> !firrtl.bundle<x: colored<uint<8>, @DV>, y: colored<uint<8>, @DV>>
   firrtl.module @AllColored() {
     %m_r = firrtl.mem Undefined {depth = 16 : i64, name = "m", portNames = ["r"], readLatency = 1 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: colored<uint<4>, @DV>, en: colored<uint<1>, @DV>, clk: colored<clock, @DV>, data flip: bundle<x: colored<uint<8>, @DV>, y: colored<uint<8>, @DV>>>
   }

@@ -246,7 +246,8 @@ def FlattenMemory : Pass<"firrtl-flatten-memory", "firrtl::FModuleOp"> {
   let summary = "Flatten aggregate memory data to a UInt";
   let description = [{
     This pass converts the data type of memories into a flat UInt, and inserts
-    appropriate bitcasts to access the data.
+    appropriate bitcasts to access the data.  The UInt has the layer color of
+    the data; a memory whose data has leaves of several colors is left alone.
   }];
   let statistics = [
     Statistic<"numFlattenedMems", "num-flatten-mems",
@@ -772,7 +773,9 @@ def LowerColors : Pass<"firrtl-lower-colors", "firrtl::FModuleOp"> {
     colored part becomes a color-dropped declaration named `name_<color>` inside
     the layerblock for its color.  Connects are decomposed to the granularity at
     which both sides agree on a partition, and expressions move to the block of
-    the color they already carry.
+    the color they already carry.  A memory whose data has one color moves into
+    the block of that color whole, keeping its name; one whose data has several
+    is refused.
 
     The pass belongs after ExpandWhens and InferDomains and BEFORE
     SpecializeLayers.  SpecializeLayers can rewrite or null the layer of a probe

@@ -1476,9 +1476,13 @@ bool TypeLoweringVisitor::visitExpr(BitCastOp op) {
       if (fieldBitwidth == 0)
         continue;
       Value src = getSubWhatever(op.getInput(), field.index());
-      // The src could be an aggregate type, bitcast it to a UInt type.
+      // The src could be an aggregate type, bitcast it to a UInt type, which
+      // is as colored as the field.
       src = builder->createOrFold<BitCastOp>(
-          UIntType::get(context, fieldBitwidth), src);
+          UIntType::get(
+              context, fieldBitwidth, /*isConst=*/false,
+              getCeilColor(field.value().type).value_or(SymbolRefAttr())),
+          src);
       // Take the first field, or else Cat the previous fields with this field.
       if (uptoBits == 0)
         srcLoweredVal = src;

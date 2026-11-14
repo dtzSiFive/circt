@@ -59,9 +59,11 @@ struct FlattenMemoryPass
         return;
 
       // Flattening packs every leaf into one word, and a word has one layer
-      // color, so packing colored data would put it in a memory that exists
-      // in builds where the data does not.  Leave colored memories alone.
-      if (memOp.getDataType().containsColor())
+      // color, so packing data of several colors would put some of it in a
+      // memory that exists in builds where it does not.  Leave such a memory
+      // alone; data of one color gives a word of that color.
+      auto color = getFloorColor(memOp.getDataType());
+      if (getCeilColor(memOp.getDataType()) != color)
         return;
 
       // Cannot flatten a memory if it has debug ports, because debug port
@@ -123,7 +125,8 @@ struct FlattenMemoryPass
       auto *context = memOp.getContext();
       ImplicitLocOpBuilder builder(memOp.getLoc(), memOp);
       // Create a new memory data type of unsigned and computed width.
-      auto flatType = UIntType::get(context, memFlatWidth);
+      auto flatType =
+          UIntType::get(context, memFlatWidth, /*isConst=*/false, color);
       for (auto port : memOp.getPorts()) {
         ports.push_back(MemOp::getTypeForPort(memOp.getDepth(), flatType,
                                               port.second, totalmaskWidths));
@@ -182,7 +185,8 @@ struct FlattenMemoryPass
             // Following condition is true, if a data field is 0 bits. Then
             // newFieldType is of smaller bits than old.
             if (getBitWidth(newFieldType) != *oldFieldBitWidth)
-              newFieldType = UIntType::get(context, *oldFieldBitWidth);
+              newFieldType = UIntType::get(context, *oldFieldBitWidth,
+                                           /*isConst=*/false, color);
             realOldField = BitCastOp::create(builder, newFieldType, oldField);
             // Mask bits require special handling, since some of the mask bits
             // need to be repeated, direct bitcasting wouldn't work. Depending

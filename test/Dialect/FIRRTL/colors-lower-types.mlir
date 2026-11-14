@@ -39,4 +39,16 @@ firrtl.circuit "Test" {
     // CHECK: firrtl.matchingconnect %out_globalId, %in_globalId : !firrtl.colored<uint<128>, @Debug>
     firrtl.matchingconnect %out, %in : !firrtl.bundle<opcode: uint<7>, globalId: colored<uint<128>, @Debug>>
   }
+
+  // A bitcast of a colored aggregate, which flattening a colored memory makes,
+  // concatenates its leaves with their colors.
+  // CHECK-LABEL: firrtl.module @BitCast
+  firrtl.module @BitCast(
+      in %in: !firrtl.bundle<a: colored<uint<4>, @DV>, b: colored<uint<4>, @DV>>,
+      out %out: !firrtl.colored<uint<8>, @DV>) {
+    // CHECK: %[[CAT:.+]] = firrtl.cat %in_a, %in_b : (!firrtl.colored<uint<4>, @DV>, !firrtl.colored<uint<4>, @DV>) -> !firrtl.colored<uint<8>, @DV>
+    // CHECK: firrtl.matchingconnect %out, %[[CAT]]
+    %0 = firrtl.bitcast %in : (!firrtl.bundle<a: colored<uint<4>, @DV>, b: colored<uint<4>, @DV>>) -> !firrtl.colored<uint<8>, @DV>
+    firrtl.matchingconnect %out, %0 : !firrtl.colored<uint<8>, @DV>
+  }
 }

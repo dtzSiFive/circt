@@ -18,13 +18,13 @@ firrtl.circuit "ColoredResultPort" {
 
 // -----
 
-// A colored memory needs a mirror memory in the layerblock with addr/en/clk
-// wired across the membrane.
-firrtl.circuit "ColoredMem" {
+// A memory moves into a layerblock whole, so one whose data has leaves of
+// several colors has no one block to go to.
+firrtl.circuit "MixedMem" {
   firrtl.layer @Debug bind {}
-  firrtl.module @ColoredMem() {
-    // expected-error @below {{a colored memory is not supported}}
-    %m_r = firrtl.mem Undefined {depth = 4 : i64, name = "m", portNames = ["r"], readLatency = 0 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: colored<uint<2>, @Debug>, en: colored<uint<1>, @Debug>, clk: colored<clock, @Debug>, data flip: colored<uint<8>, @Debug>>
+  firrtl.module @MixedMem() {
+    // expected-error @below {{a memory whose data has more than one layer color is not lowered by this pass}}
+    %m_r = firrtl.mem Undefined {depth = 4 : i64, name = "m", portNames = ["r"], readLatency = 0 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: bundle<a: uint<8>, b: colored<uint<8>, @Debug>>>
   }
 }
 

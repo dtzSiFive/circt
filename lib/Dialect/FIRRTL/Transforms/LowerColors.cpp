@@ -278,6 +278,7 @@ private:
   void moveExpr(Operation *op);
   void moveStatement(Operation *op);
   void lowerSocket(SocketOp socket);
+  void lowerMemory(MemOp mem);
 
   MLIRContext *getContext() { return module.getContext(); }
 
@@ -756,6 +757,34 @@ void ColorSplitter::lowerSocket(SocketOp socket) {
   movedValues[data] = color;
 }
 
+void ColorSplitter::lowerMemory(MemOp mem) {
+  // A memory whose data is all of one color exists only where that color
+  // does, and so do its ports, so it moves whole into the block of the color,
+  // as a register does.  It keeps its name: a memory is lowered to modules
+  // named after it, and this one has to lower the way the same memory written
+  // in that block does.
+  auto dataType = mem.getDataType();
+  auto color = getFloorColor(dataType);
+  if (getCeilColor(dataType) != color) {
+    reject(mem) << "a memory whose data has more than one layer color is not "
+                   "lowered by this pass";
+    return;
+  }
+  SmallVector<Type> portTypes;
+  for (auto port : mem.getResults())
+    portTypes.push_back(
+        type_cast<FIRRTLBaseType>(port.getType()).getAllColorDroppedType());
+  auto part = MemOp::create(
+      builderFor(color), mem.getLoc(), portTypes, mem.getReadLatency(),
+      mem.getWriteLatency(), mem.getDepth(), mem.getRuw(), mem.getPortNames(),
+      mem.getName(), mem.getNameKind(), mem.getAnnotations(),
+      mem.getPortAnnotations(), mem.getInnerSymAttr(), mem.getInitAttr(),
+      mem.getPrefixAttr());
+  for (auto [port, partPort] : llvm::zip(mem.getResults(), part.getResults()))
+    splitValues[port] = {{color, partPort}};
+  toErase.push_back(mem);
+}
+
 void ColorSplitter::adoptLayerBlock(LayerBlockOp layerBlock) {
   // A layerblock colors what is declared in it, so its contents belong in the
   // one block this pass keeps per layer, next to the parts of declarations
@@ -820,9 +849,9 @@ void ColorSplitter::processOp(Operation &op) {
                      "lowered by this pass; run it after ExpandWhens";
     return;
   }
-  if (isa<MemOp>(op)) {
-    if (colorInResults || splitOperand)
-      reject(&op) << "a colored memory is not supported";
+  if (auto mem = dyn_cast<MemOp>(op)) {
+    if (colorInResults)
+      lowerMemory(mem);
     return;
   }
   if (isa<InstanceOp, InstanceChoiceOp>(op)) {
