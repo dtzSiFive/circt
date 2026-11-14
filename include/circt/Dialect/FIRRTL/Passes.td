@@ -255,6 +255,28 @@ def FlattenMemory : Pass<"firrtl-flatten-memory", "firrtl::FModuleOp"> {
   ];
 }
 
+def SplitMemoryColors : Pass<"firrtl-split-memory-colors", "firrtl::FModuleOp"> {
+  let summary = "Split a memory whose data has leaves of several layer colors";
+  let description = [{
+    A memory whose data has leaves of several layer colors becomes one memory
+    per color, each holding the partition of the data of that color, with the
+    same ports, depth, latencies and read-under-write behavior.  The part of
+    the floor color of the data is the memory the design would have without
+    its more colored leaves: it keeps the name, the inner symbol and the
+    annotations.  Every other part is named `name_<color>`.
+
+    Every use of a port is rewritten where it is: each part's address,
+    enable and clock are driven wherever the memory's were, a value of the
+    data that lies in one part is that part's value, and a connect of data
+    that spans several parts becomes one connect per part.
+
+    Run before anything gives a memory an identity, in every flow: before
+    FlattenMemory packs a memory into a word and fixes its mask granularity,
+    and before LowerTypes splits one into a memory per field.  LowerColors
+    then moves each colored part into the layerblock of its color.
+  }];
+}
+
 def LowerMemory : Pass<"firrtl-lower-memory", "firrtl::CircuitOp"> {
   let summary = "Lower memories to generated modules";
   let description = [{

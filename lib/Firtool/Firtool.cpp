@@ -111,6 +111,12 @@ LogicalResult firtool::populateCHIRRTLToLowFIRRTL(mlir::PassManager &pm,
     pm.addNestedPass<firrtl::CircuitOp>(firrtl::createVBToBV());
   }
 
+  // A memory whose data has several layer colors becomes one memory per color
+  // before it is packed into a word or split into fields, so that its
+  // uncolored part is the memory the design has without its colored fields.
+  pm.nest<firrtl::CircuitOp>().nest<firrtl::FModuleOp>().addPass(
+      firrtl::createSplitMemoryColors());
+
   if (!opt.shouldLowerMemories())
     pm.nest<firrtl::CircuitOp>().nest<firrtl::FModuleOp>().addPass(
         firrtl::createFlattenMemory());
