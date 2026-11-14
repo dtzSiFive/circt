@@ -29,7 +29,7 @@ firrtl.circuit "Mixed" {
   // CHECK-NOT: firrtl.bitcast
   // CHECK: firrtl.mem {{.*}} data flip: bundle<x: colored<uint<8>, @DV>, y: colored<uint<8>, @DV>>>
   firrtl.module @AllColored() {
-    %m_r = firrtl.mem Undefined {depth = 16 : i64, name = "m", portNames = ["r"], readLatency = 1 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<4>, en: uint<1>, clk: clock, data flip: bundle<x: colored<uint<8>, @DV>, y: colored<uint<8>, @DV>>>
+    %m_r = firrtl.mem Undefined {depth = 16 : i64, name = "m", portNames = ["r"], readLatency = 1 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: colored<uint<4>, @DV>, en: colored<uint<1>, @DV>, clk: colored<clock, @DV>, data flip: bundle<x: colored<uint<8>, @DV>, y: colored<uint<8>, @DV>>>
   }
 
   // An uncolored memory is still flattened.

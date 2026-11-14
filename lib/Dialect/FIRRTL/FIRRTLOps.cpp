@@ -3758,12 +3758,18 @@ FIRRTLType MemOp::getTypeForPort(uint64_t depth, FIRRTLBaseType dataType,
   auto *context = dataType.getContext();
   if (portKind == PortKind::Debug)
     return RefType::get(FVectorType::get(dataType, depth));
+
+  // The address, enable and clock serve every leaf of the data, so they exist
+  // wherever any leaf does: they carry the floor color of the data, and so
+  // does a mask given by its width.  The data, and a mask shaped like it, keep
+  // each leaf's own color.
+  auto color = getFloorColor(dataType);
   FIRRTLBaseType maskType;
   // maskBits not specified (==0), then get the mask type from the dataType.
   if (maskBits == 0)
     maskType = dataType.getMaskType();
   else
-    maskType = UIntType::get(context, maskBits);
+    maskType = UIntType::get(context, maskBits, /*isConst=*/false, color);
 
   auto getId = [&](StringRef name) -> StringAttr {
     return StringAttr::get(context, name);
@@ -3771,11 +3777,14 @@ FIRRTLType MemOp::getTypeForPort(uint64_t depth, FIRRTLBaseType dataType,
 
   SmallVector<BundleType::BundleElement, 7> portFields;
 
-  auto addressType = UIntType::get(context, getAddressWidth(depth));
+  auto addressType =
+      UIntType::get(context, getAddressWidth(depth), /*isConst=*/false, color);
+  auto bitType = UIntType::get(context, 1, /*isConst=*/false, color);
 
   portFields.push_back({getId("addr"), false, addressType});
-  portFields.push_back({getId("en"), false, UIntType::get(context, 1)});
-  portFields.push_back({getId("clk"), false, ClockType::get(context)});
+  portFields.push_back({getId("en"), false, bitType});
+  portFields.push_back(
+      {getId("clk"), false, ClockType::get(context, /*isConst=*/false, color)});
 
   switch (portKind) {
   case PortKind::Read:
@@ -3789,7 +3798,7 @@ FIRRTLType MemOp::getTypeForPort(uint64_t depth, FIRRTLBaseType dataType,
 
   case PortKind::ReadWrite:
     portFields.push_back({getId("rdata"), true, dataType});
-    portFields.push_back({getId("wmode"), false, UIntType::get(context, 1)});
+    portFields.push_back({getId("wmode"), false, bitType});
     portFields.push_back({getId("wdata"), false, dataType});
     portFields.push_back({getId("wmask"), false, maskType});
     break;

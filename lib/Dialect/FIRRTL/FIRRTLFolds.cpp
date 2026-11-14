@@ -3423,10 +3423,8 @@ struct FoldUnusedBits : public mlir::OpRewritePattern<MemOp> {
                                 /*isConst=*/false, type.getColor());
     SmallVector<Type> portTypes;
     for (auto [i, port] : llvm::enumerate(mem.getResults())) {
-      // The mask's width, and so its color, is spelled the way the verifier
-      // spells it: a ground data type keeps the memory's own mask width.
-      portTypes.push_back(MemOp::getTypeForPort(
-          mem.getDepth(), newType, mem.getPortKind(i), mem.getMaskBits()));
+      portTypes.push_back(
+          MemOp::getTypeForPort(mem.getDepth(), newType, mem.getPortKind(i)));
     }
     auto newMem = rewriter.replaceOpWithNewOp<MemOp>(
         mem, portTypes, mem.getReadLatency(), mem.getWriteLatency(),

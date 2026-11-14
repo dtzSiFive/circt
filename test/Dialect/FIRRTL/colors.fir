@@ -121,3 +121,47 @@ circuit Test:
     invalidate b
     invalidate v
     invalidate u
+
+  ; A memory port's address, enable and clock serve every leaf of the data, so
+  ; they carry the floor color of the data.  The data and the mask keep each
+  ; leaf's own color.
+  ; CHECK-LABEL: firrtl.module private @Memories
+  ; CHECK: firrtl.mem {{.*}} name = "m"
+  ; CHECK-SAME: !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data: bundle<op: uint<5>, gid: colored<uint<32>, @Debug>>, mask: bundle<op: uint<1>, gid: colored<uint<1>, @Debug>>>
+  ; CHECK: firrtl.mem {{.*}} name = "g"
+  ; CHECK-SAME: !firrtl.bundle<addr: colored<uint<2>, @Debug>, en: colored<uint<1>, @Debug>, clk: colored<clock, @Debug>, data: colored<uint<32>, @Debug>, mask: colored<uint<1>, @Debug>>
+  ; FIR: data-type => { op : UInt<5>, gid : UInt<32> color Debug }
+  module Memories:
+    input clock : Clock
+    input a : UInt<2>
+    input in : { op : UInt<5>, gid : UInt<32> color Debug }
+    mem m :
+      data-type => { op : UInt<5>, gid : UInt<32> color Debug }
+      depth => 4
+      read-latency => 1
+      write-latency => 1
+      writer => w
+      read-under-write => undefined
+    connect m.w.addr, a
+    connect m.w.en, UInt<1>(1)
+    connect m.w.clk, clock
+    connect m.w.data, in
+    connect m.w.mask.op, UInt<1>(1)
+    connect m.w.mask.gid, UInt<1>(1)
+
+    ; So a memory whose data has one color may be addressed by hardware of
+    ; that color.
+    wire ga : UInt<2> color Debug
+    connect ga, a
+    mem g :
+      data-type => UInt<32> color Debug
+      depth => 4
+      read-latency => 1
+      write-latency => 1
+      writer => w
+      read-under-write => undefined
+    connect g.w.addr, ga
+    connect g.w.en, UInt<1>(1)
+    connect g.w.clk, clock
+    connect g.w.data, in.gid
+    connect g.w.mask, UInt<1>(1)

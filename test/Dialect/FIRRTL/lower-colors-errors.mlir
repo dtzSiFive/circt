@@ -24,7 +24,7 @@ firrtl.circuit "ColoredMem" {
   firrtl.layer @Debug bind {}
   firrtl.module @ColoredMem() {
     // expected-error @below {{a colored memory is not supported}}
-    %m_r = firrtl.mem Undefined {depth = 4 : i64, name = "m", portNames = ["r"], readLatency = 0 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: colored<uint<8>, @Debug>>
+    %m_r = firrtl.mem Undefined {depth = 4 : i64, name = "m", portNames = ["r"], readLatency = 0 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: colored<uint<2>, @Debug>, en: colored<uint<1>, @Debug>, clk: colored<clock, @Debug>, data flip: colored<uint<8>, @Debug>>
   }
 }
 

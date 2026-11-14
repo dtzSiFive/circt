@@ -276,9 +276,9 @@ firrtl.circuit "Test" {
 
 // -----
 
-// A memory's address, enable and clock are fields of its port types, which the
-// memory fixes to be uncolored, so a colored address into one is an ordinary
-// color-losing connect.
+// A memory's address, enable and clock are fields of its port types, which carry
+// the floor color of its data, here none, so a colored address into one is an
+// ordinary color-losing connect.
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
   firrtl.module @Test() {
