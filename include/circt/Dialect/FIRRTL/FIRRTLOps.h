@@ -170,6 +170,12 @@ public:
   }
 };
 
+/// An expression whose result type is inferred with the join of its operands'
+/// layer colors, so that its result is at least as colored as they are.
+template <typename ConcreteOp>
+class JoinsOperandColors
+    : public OpTrait::TraitBase<ConcreteOp, JoinsOperandColors> {};
+
 // This is a summary of a FIRRTL::MemOp. It defines the relevant properties of
 // the FIRRTL memory, and can be constructed by parsing its attributes.
 struct FirMemory {

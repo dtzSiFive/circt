@@ -443,6 +443,31 @@ firrtl.circuit "Test" {
 
 // -----
 
+// Every op with a result is checked, not only those that spell it: an LTL
+// intrinsic infers its result type without joining its operands' colors.
+firrtl.circuit "Test" {
+  firrtl.layer @DV bind {}
+  firrtl.module @Test() {
+    %w = firrtl.wire : !firrtl.colored<uint<1>, @DV>
+    // expected-error @below {{result loses layer color: an operand is colored @DV but the result is uncolored}}
+    %d = firrtl.int.ltl.delay %w, 1, 0 : (!firrtl.colored<uint<1>, @DV>) -> !firrtl.uint<1>
+  }
+}
+
+// -----
+
+// A result whose type cannot carry a color is uncolored.
+firrtl.circuit "Test" {
+  firrtl.layer @DV bind {}
+  firrtl.module @Test() {
+    %w = firrtl.wire : !firrtl.bundle<a: colored<uint<8>, @DV>>
+    // expected-error @below {{result loses layer color: an operand is colored @DV but the result is uncolored}}
+    %s = firrtl.hwStructCast %w : (!firrtl.bundle<a: colored<uint<8>, @DV>>) -> !hw.struct<a: i8>
+  }
+}
+
+// -----
+
 // An alias does not hide the color of the leaf it names from a connect.
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}

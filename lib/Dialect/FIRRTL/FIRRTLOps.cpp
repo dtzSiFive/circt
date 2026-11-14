@@ -1907,6 +1907,10 @@ static LogicalResult verifyLayerColorSymbol(SymbolRefAttr layer, Location loc,
   return success();
 }
 
+/// Check that an op's results carry its operands' colors.  Defined with the
+/// layer colors of results.
+static LogicalResult verifyResultColors(Operation *op);
+
 /// A statement happens where everything it reads exists, under every
 /// condition and layerblock around it, so those colors must have a join.
 /// Connects have their own check.
@@ -2091,19 +2095,29 @@ LogicalResult FModuleOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   }
 
   // A color can be on the type of any value, and the dialect has no general
-  // symbol-use hook for types, so the module checks its own body.  On an
-  // uncolored design this costs one bit test per op, because containsColor is
-  // a recursive type property.
+  // symbol-use hook for types, so the module checks its own body.  Every op
+  // is checked here for the colors its results carry too, so that no op is
+  // left unchecked by not asking.  A value is defined before the ops that use
+  // it, so no op has a colored operand before a colored port or result has
+  // been seen.  On an uncolored design this costs one bit test per port and
+  // result, because containsColor is a recursive type property.
+  bool sawColor = llvm::any_of(getBodyBlock()->getArgumentTypes(),
+                               [](Type type) { return containsColor(type); });
   auto result = getBodyBlock()->walk([&](Operation *op) {
     if (failed(verifyStatementColors(op)))
       return WalkResult::interrupt();
     for (auto value : op->getResults()) {
+      if (!containsColor(value.getType()))
+        continue;
+      sawColor = true;
       if (failed(verifyColorSymbolUses(
               value.getType(), op->getLoc(), circuitOp, symbolTable,
               Twine("the result of this '") + op->getName().getStringRef() +
                   "' op")))
         return WalkResult::interrupt();
     }
+    if (sawColor && failed(verifyResultColors(op)))
+      return WalkResult::interrupt();
     return WalkResult::advance();
   });
   if (result.wasInterrupted())
@@ -7278,16 +7292,40 @@ void VerbatimWireOp::getAsmResultNames(
 }
 
 //===----------------------------------------------------------------------===//
-// Layer colors of spelled result types
+// Layer colors of results
 //===----------------------------------------------------------------------===//
 
-/// Check an op that spells its own result type instead of inferring it.  Type
-/// inference is where an expression's result picks up the join of its
-/// operands' colors, so an op that skips it could hand back an uncolored value
-/// computed from colored data.  Its result exists only where every operand
-/// does, so every leaf of every result must be at least as colored as every
-/// leaf of every operand.
-static LogicalResult verifySpelledResultColors(Operation *op) {
+/// Check that an op's results carry its operands' colors.  A result exists
+/// only where every operand does, so every leaf of every result must be at
+/// least as colored as every leaf of every operand, unless the layerblocks
+/// around the op already gate it that deep.  A result whose type cannot carry
+/// a color is uncolored.
+///
+/// Every FIRRTL op with a result is checked, except:
+/// - an expression whose result type is inferred, since inference joins its
+///   operands' colors into it;
+/// - node, contract, unsafe_domain_cast and constCast, whose results have the
+///   types of their inputs;
+/// - bundlecreate and vectorcreate, which take each operand as one field or
+///   element of exactly its type;
+/// - registers, whose clock, reset and reset value verifyRegisterColors checks;
+/// - ref.cast, whose probes' colors its layer check covers.
+/// What an op reads by name rather than as an operand is not seen here: the
+/// path of xmr.ref and xmr.deref, and the symbols of a verbatim op.  An op of
+/// another dialect, such as debug information, is left to LowerColors, which
+/// refuses it if it uses colored hardware.
+static LogicalResult verifyResultColors(Operation *op) {
+  if (op->getNumResults() == 0 ||
+      !isa_and_nonnull<FIRRTLDialect, chirrtl::CHIRRTLDialect>(
+          op->getDialect()) ||
+      llvm::none_of(op->getOperandTypes(),
+                    [](Type type) { return containsColor(type); }))
+    return success();
+  if (op->hasTrait<JoinsOperandColors>() ||
+      isa<NodeOp, ContractOp, UnsafeDomainCastOp, ConstCastOp, BundleCreateOp,
+          VectorCreateOp, RegOp, RegResetOp, RefCastOp>(op))
+    return success();
+
   SymbolRefAttr operandColor;
   for (auto operand : op->getOperands()) {
     auto type = type_dyn_cast<FIRRTLType>(operand.getType());
@@ -7309,13 +7347,14 @@ static LogicalResult verifySpelledResultColors(Operation *op) {
   auto region = getColoredExistenceAt(op);
   for (auto result : op->getResults()) {
     auto type = type_dyn_cast<FIRRTLBaseType>(result.getType());
-    if (!type)
-      continue;
-    auto anonType = type.getAnonymousType();
-    if (isColorAtMostExistence(operandColor, getFloorColor(anonType), region))
+    auto anonType = type ? type.getAnonymousType() : FIRRTLBaseType();
+    auto floor = anonType ? getFloorColor(anonType) : SymbolRefAttr();
+    if (isColorAtMostExistence(operandColor, floor, region))
       continue;
     SmallString<32> path;
-    auto leaf = findLeafBelowColor(anonType, operandColor, path);
+    std::optional<SymbolRefAttr> leaf;
+    if (anonType)
+      leaf = findLeafBelowColor(anonType, operandColor, path);
     auto diag = op->emitOpError()
                 << "result loses layer color: an operand is colored "
                 << operandColor << " but ";
@@ -7367,10 +7406,8 @@ LogicalResult DPICallIntrinsicOp::verify() {
   auto checkType = [this](Type type) {
     return isTypeAllowedForDPI(*this, type);
   };
-  if (!llvm::all_of(this->getResultTypes(), checkType) ||
-      !llvm::all_of(this->getOperandTypes(), checkType))
-    return failure();
-  return verifySpelledResultColors(*this);
+  return success(llvm::all_of(this->getResultTypes(), checkType) &&
+                 llvm::all_of(this->getOperandTypes(), checkType));
 }
 
 SmallVector<std::pair<circt::FieldRef, circt::FieldRef>>
@@ -7398,46 +7435,6 @@ DPICallIntrinsicOp::computeDataFlow() {
           });
   }
   return deps;
-}
-
-//===----------------------------------------------------------------------===//
-// Other ops that spell their result type
-//===----------------------------------------------------------------------===//
-
-LogicalResult GenericIntrinsicOp::verify() {
-  return verifySpelledResultColors(*this);
-}
-
-LogicalResult ClockGateIntrinsicOp::verify() {
-  return verifySpelledResultColors(*this);
-}
-
-LogicalResult ClockInverterIntrinsicOp::verify() {
-  return verifySpelledResultColors(*this);
-}
-
-LogicalResult ClockDividerIntrinsicOp::verify() {
-  return verifySpelledResultColors(*this);
-}
-
-LogicalResult IsXIntrinsicOp::verify() {
-  return verifySpelledResultColors(*this);
-}
-
-LogicalResult HasBeenResetIntrinsicOp::verify() {
-  return verifySpelledResultColors(*this);
-}
-
-LogicalResult VerbatimExprOp::verify() {
-  return verifySpelledResultColors(*this);
-}
-
-LogicalResult VerbatimWireOp::verify() {
-  return verifySpelledResultColors(*this);
-}
-
-LogicalResult UninferredResetCastOp::verify() {
-  return verifySpelledResultColors(*this);
 }
 
 //===----------------------------------------------------------------------===//
@@ -7493,7 +7490,7 @@ LogicalResult BitCastOp::verify() {
         return emitError("cannot cast non-'const' input type ")
                << getOperand().getType() << " to 'const' result type "
                << getType();
-      return verifySpelledResultColors(*this);
+      return success();
     }
     return emitError("the bitwidth of input (")
            << *inTypeBits << ") and result (" << *resTypeBits

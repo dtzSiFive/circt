@@ -29,10 +29,15 @@ def SameOperandsIntTypeKind : NativeOpTrait<"SameOperandsIntTypeKind"> {
   let cppNamespace = "::circt::firrtl";
 }
 
+def JoinsOperandColors : NativeOpTrait<"JoinsOperandColors"> {
+  let cppNamespace = "::circt::firrtl";
+}
+
 // A common base class for operations that implement type inference and parsed
 // argument validation.
 class FIRRTLExprOp<string mnemonic, list<Trait> traits = []> :
-    FIRRTLOp<mnemonic, traits # [HasCustomSSAName, InferTypeOpInterface, Pure]> {
+    FIRRTLOp<mnemonic, traits # [HasCustomSSAName, InferTypeOpInterface, Pure,
+                                 JoinsOperandColors]> {
 
   // The narrow operation-specific type inference method. Operations can
   // override this with an inline declaration for the class header, or just
@@ -1065,7 +1070,6 @@ def VerbatimExprOp : FIRRTLOp<"verbatim.expr",
   let arguments = (ins StrAttr:$text, Variadic<AnyType>:$substitutions,
                        DefaultValuedAttr<NameRefArrayAttr,"{}">:$symbols);
   let results = (outs FIRRTLBaseType:$result);
-  let hasVerifier = 1;
   let assemblyFormat = [{
     $text (`(` $substitutions^ `)`)?
     `:` functional-type($substitutions, $result) attr-dict
@@ -1102,7 +1106,6 @@ def VerbatimWireOp : FIRRTLOp<"verbatim.wire",
   let arguments = (ins StrAttr:$text, Variadic<AnyType>:$substitutions,
                        DefaultValuedAttr<NameRefArrayAttr,"{}">:$symbols);
   let results = (outs FIRRTLBaseType:$result);
-  let hasVerifier = 1;
   let assemblyFormat = [{
     $text (`(` $substitutions^ `)`)?
     `:` functional-type($substitutions, $result) attr-dict
@@ -1135,7 +1138,6 @@ def UninferredResetCastOp : FIRRTLOp<"resetCast", [HasCustomSSAName, Pure, SameG
   }];
   let arguments = (ins AnyResetType:$input);
   let results = (outs AnyResetType:$result);
-  let hasVerifier = 1;
   let hasFolder = 1;
   let assemblyFormat =
     "$input attr-dict `:` functional-type($input, $result)";
