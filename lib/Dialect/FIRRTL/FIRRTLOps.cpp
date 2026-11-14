@@ -317,63 +317,95 @@ static ParseResult parseNameKind(OpAsmParser &parser,
 // Layer Verification Utilities
 //===----------------------------------------------------------------------===//
 
-LayerSet circt::firrtl::getAmbientLayersAt(Operation *op) {
-  // Crawl through the parent ops, accumulating all ambient layers at the given
-  // operation.
+/// Where something in `block` exists: the layers that must all be enabled for
+/// it to be in a build.  These are the layers of the layer blocks around it,
+/// the layers its module enables if `moduleLayers`, and if `conditions`, the
+/// colors of the `when` conditions and `match` subjects around it.  The walk
+/// stops at the block `stop`.
+static LayerSet getExistenceIn(Block *block, bool moduleLayers,
+                               bool conditions = false, Block *stop = nullptr) {
   LayerSet result;
-  for (; op != nullptr; op = op->getParentOp()) {
-    if (auto module = dyn_cast<FModuleLike>(op)) {
-      auto layers = module.getLayersAttr().getAsRange<SymbolRefAttr>();
-      result.insert(layers.begin(), layers.end());
+  auto insertColor = [&](SymbolRefAttr color) {
+    if (color)
+      result.insert(color);
+  };
+  for (; block && block != stop; block = block->getParentOp()->getBlock()) {
+    auto *parent = block->getParentOp();
+    if (!parent)
+      break;
+    if (auto module = dyn_cast<FModuleLike>(parent)) {
+      if (moduleLayers) {
+        auto layers = module.getLayersAttr().getAsRange<SymbolRefAttr>();
+        result.insert(layers.begin(), layers.end());
+      }
       break;
     }
-    if (auto layerblock = dyn_cast<LayerBlockOp>(op)) {
-      result.insert(layerblock.getLayerName());
-      continue;
-    }
+    if (auto layerBlock = dyn_cast<LayerBlockOp>(parent))
+      result.insert(layerBlock.getLayerName());
+    else if (auto when = dyn_cast<WhenOp>(parent); when && conditions)
+      insertColor(getColor(when.getCondition().getType()));
+    else if (auto match = dyn_cast<MatchOp>(parent); match && conditions)
+      walkLeafColors(type_cast<FIRRTLType>(match.getInput().getType()),
+                     insertColor);
   }
   return result;
 }
 
-/// Get the ambient layer requirements at the definition site of the value.
-static LayerSet getAmbientLayersFor(Value value) {
-  return getAmbientLayersAt(getFieldRefFromValue(value).getDefiningOp());
+/// The join of a set of layers: the deepest of them when they lie on one path
+/// of the layer tree, or nullopt when two of them are siblings.
+static std::optional<SymbolRefAttr> joinLayers(const LayerSet &layers) {
+  SymbolRefAttr result;
+  for (auto layer : layers) {
+    auto joined = joinColors(result, layer);
+    if (!joined)
+      return std::nullopt;
+    result = *joined;
+  }
+  return result;
 }
 
-/// Get the effective layer requirements for the given value.
-/// The effective layers for a value is the union of
-///   - the ambient layers for the cannonical storage location.
-///   - the layer color of the value's type.
-/// A probe's color is the join of its layer parameter and the color of the
-/// data it probes, so probing colored hardware carries the same requirement
-/// that writing the layer on the probe does.
+LayerSet circt::firrtl::getAmbientLayersAt(Operation *op) {
+  return getExistenceIn(op->getBlock(), /*moduleLayers=*/true);
+}
+
+/// Get the effective layer requirements for the given value: the layers where
+/// it is declared, counting the layers its module enables, and the color of a
+/// probe or the layer of a socket.  A port is declared in the body of its
+/// module.  A probe's color is the join of its layer parameter and the color
+/// of the data it probes, so probing colored hardware carries the same
+/// requirement that writing the layer on the probe does.
 static LayerSet getLayersFor(Value value) {
-  auto result = getAmbientLayersFor(value);
-  if (auto type = dyn_cast<RefType>(value.getType()))
+  auto result =
+      getExistenceIn(getFieldRefFromValue(value).getValue().getParentBlock(),
+                     /*moduleLayers=*/true);
+  if (auto type = type_dyn_cast<RefType>(value.getType())) {
     if (auto color = type.getColor())
       result.insert(color);
+  } else if (auto type = type_dyn_cast<SocketType>(value.getType())) {
+    if (auto layer = type.getLayer())
+      result.insert(layer);
+  }
   return result;
 }
 
-// For a port, the layers enabled where it is declared are the layers its
-// module enables; for anything else, the layer blocks around it as well.
-// Where a delegate that carries the capability happens to sit says nothing
-// about the target.
-LayerSet circt::firrtl::getSocketExistence(Value cap) {
-  LayerSet result;
-  auto root = getFieldRefFromValue(cap).getValue();
-  if (auto arg = dyn_cast<BlockArgument>(root)) {
-    if (auto module = dyn_cast<FModuleLike>(arg.getOwner()->getParentOp())) {
-      auto layers = module.getLayersAttr().getAsRange<SymbolRefAttr>();
-      result.insert(layers.begin(), layers.end());
-    }
-  } else {
-    result = getAmbientLayersAt(root.getDefiningOp());
-  }
-  if (auto type = type_dyn_cast<SocketType>(cap.getType()))
-    if (auto layer = type.getLayer())
-      result.insert(layer);
-  return result;
+/// Where colored hardware at `op` exists: the layer blocks around it, and if
+/// `conditions`, the colored `when` conditions and `match` subjects around it,
+/// up to the block `stop`.  Unlike probes and sockets, colored hardware does
+/// not count the layers its module enables.
+static LayerSet getColoredExistenceAt(Operation *op, bool conditions = false,
+                                      Block *stop = nullptr) {
+  return getExistenceIn(op->getBlock(), /*moduleLayers=*/false, conditions,
+                        stop);
+}
+
+/// The join of the colors of the colored conditions and layerblocks around an
+/// operation, up to but not including `stop`, or nullopt when two of them are
+/// siblings.  A connect under a colored condition only happens where that
+/// condition exists, so the condition's color is part of the color of what the
+/// connect drives.
+static std::optional<SymbolRefAttr> getContextColor(Operation *op,
+                                                    Block *stop = nullptr) {
+  return joinLayers(getColoredExistenceAt(op, /*conditions=*/true, stop));
 }
 
 /// Check that the source layer is compatible with the destination layer.
@@ -1874,12 +1906,6 @@ static LogicalResult verifyLayerColorSymbol(SymbolRefAttr layer, Location loc,
   }
   return success();
 }
-
-/// The join of the colors of the colored conditions and layerblocks around an
-/// operation, up to but not including `stop`.  Defined with the connect
-/// checks.
-static std::optional<SymbolRefAttr> getContextColor(Operation *op,
-                                                    Block *stop = nullptr);
 
 /// A statement happens where everything it reads exists, under every
 /// condition and layerblock around it, so those colors must have a join.
@@ -4042,16 +4068,15 @@ static LogicalResult verifyInitialAttr(Operation *op, FIRRTLBaseType regType,
 // Layer colors of declaration operands
 //===----------------------------------------------------------------------===//
 
-/// The layer of the innermost layerblock around `op`, or null outside one.
-/// Hardware inside a layerblock exists only where the layer does, so it is at
-/// least this colored whatever its type says.  Layerblocks nest along the
-/// layer tree, so the innermost one is the join of all of them.
-static SymbolRefAttr getRegionColor(Operation *op) {
-  for (auto *parent = op->getParentOp(); parent && !isa<FModuleOp>(parent);
-       parent = parent->getParentOp())
-    if (auto layerBlock = dyn_cast<LayerBlockOp>(parent))
-      return layerBlock.getLayerName();
-  return {};
+/// Whether `color` is at most where a leaf of colored hardware exists: the
+/// color `leaf` of its type, or the layers `region` it is declared under,
+/// since hardware inside a layerblock exists only where the layer does,
+/// whatever its type says.  Layerblocks nest along the layer tree, and colored
+/// hardware inside one lies on its path, so this is `color` at most the join
+/// of the two.
+static bool isColorAtMostExistence(SymbolRefAttr color, SymbolRefAttr leaf,
+                                   const LayerSet &region) {
+  return isColorAtMost(color, leaf) || isLayerCompatibleWith(color, region);
 }
 
 /// Append a field name to a diagnostic path.
@@ -4151,7 +4176,7 @@ static LogicalResult verifyRegisterColors(Operation *op, FIRRTLBaseType regType,
                                           Value resetValue = {}) {
   // A color belongs to the leaf type, not to the name an alias gives it.
   auto anonRegType = regType.getAnonymousType();
-  auto region = getRegionColor(op);
+  auto region = getColoredExistenceAt(op);
 
   auto checkGate = [&](Value gate, StringRef verb,
                        StringRef noun) -> LogicalResult {
@@ -4161,8 +4186,8 @@ static LogicalResult verifyRegisterColors(Operation *op, FIRRTLBaseType regType,
     if (!gateType.containsColor())
       return success();
     auto color = gateType.getAnonymousType().getColor();
-    if (!color || isColorAtMost(color, region) ||
-        isColorAtMost(color, getFloorColor(anonRegType)))
+    if (!color ||
+        isColorAtMostExistence(color, getFloorColor(anonRegType), region))
       return success();
 
     SmallString<32> path;
@@ -4186,7 +4211,8 @@ static LogicalResult verifyRegisterColors(Operation *op, FIRRTLBaseType regType,
   auto resetType = type_cast<FIRRTLBaseType>(resetValue.getType());
   if (!resetType.containsColor() || preservesColors(resetType, regType))
     return success();
-  if (auto ceil = getCeilColor(resetType); ceil && isColorAtMost(*ceil, region))
+  if (auto ceil = getCeilColor(resetType);
+      ceil && isLayerCompatibleWith(*ceil, region))
     return success();
 
   SmallString<32> path;
@@ -4777,35 +4803,6 @@ static LogicalResult checkSingleConnect(FConnectLike connect) {
   return success();
 }
 
-/// Return the join of the layer colors of the conditions of the `when` ops
-/// enclosing `op`, or nullopt when two of them are incomparable.  A connect
-/// under a colored condition only happens where that condition exists, so the
-/// condition's color is part of the color of what the connect drives.
-static std::optional<SymbolRefAttr> getContextColor(Operation *op,
-                                                    Block *stop) {
-  SymbolRefAttr color;
-  auto *block = op->getBlock();
-  while (block && block != stop) {
-    auto *parentOp = block->getParentOp();
-    if (!parentOp || isa<FModuleOp>(parentOp))
-      break;
-    std::optional<SymbolRefAttr> parentColor = SymbolRefAttr();
-    if (auto whenOp = dyn_cast<WhenOp>(parentOp))
-      parentColor = getColor(whenOp.getCondition().getType());
-    else if (auto matchOp = dyn_cast<MatchOp>(parentOp))
-      parentColor =
-          getCeilColor(type_cast<FIRRTLType>(matchOp.getInput().getType()));
-    else if (auto layerBlock = dyn_cast<LayerBlockOp>(parentOp))
-      parentColor = layerBlock.getLayerName();
-    auto joined = parentColor ? joinColors(color, *parentColor) : std::nullopt;
-    if (!joined)
-      return std::nullopt;
-    color = *joined;
-    block = parentOp->getBlock();
-  }
-  return color;
-}
-
 /// Check the gain-only law on a connect: data may gain layer colors, never
 /// lose them.  A destination colored C accepts a source that is uncolored or
 /// colored with C or an ancestor of C.  A sibling color is rejected because
@@ -4854,7 +4851,7 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
   // driven there is driven unconditionally as far as it can tell, and it can
   // only be read under that `when`.
   struct Side {
-    SymbolRefAttr region;
+    LayerSet region;
     SymbolRefAttr context;
   };
   LogicalResult sideResult = success();
@@ -4866,7 +4863,7 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
     auto ref = getDeclarationRef(value, refs, &accesses);
     auto root = ref.getValue();
     auto *decl = root.getDefiningOp();
-    auto region = decl ? getRegionColor(decl) : SymbolRefAttr();
+    auto region = decl ? getColoredExistenceAt(decl) : LayerSet();
     if (!isSink)
       return {region, {}};
     // The conditions around both the declaration and the connect were found
@@ -4887,7 +4884,7 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
     }
     for (auto [subaccess, fieldID] : accesses) {
       auto index = getColor(subaccess.getIndex().getType());
-      if (isColorAtMost(index, element) || isColorAtMost(index, region))
+      if (isColorAtMostExistence(index, element, region))
         continue;
       auto diag = connect.emitOpError()
                   << "destination is selected by an index colored " << index
@@ -4922,8 +4919,7 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
                  << "source color " << sType.getColor()
                  << " is incomparable with the enclosing condition color "
                  << d.context;
-        if (isColorAtMost(*source, dType.getColor()) ||
-            isColorAtMost(*source, d.region))
+        if (isColorAtMostExistence(*source, dType.getColor(), d.region))
           return success();
         return emitLoss(*source, dType.getColor(), path);
       });
@@ -5045,7 +5041,7 @@ LogicalResult SocketDelegateOp::verify() {
   // destination can be declared in different ones.  Two clauses cover
   // what the types cannot see.
   auto *op = getOperation();
-  auto destExistence = getSocketExistence(getDest());
+  auto destExistence = getLayersFor(getDest());
 
   // `ref.define`'s layer clause, and owed for the same reason: a delegate
   // that is more gated than the obligation it carries leaves the
@@ -5069,7 +5065,7 @@ LogicalResult SocketDelegateOp::verify() {
   // is not implied when the destination is a wire hop declared in a layer
   // block and the source a capability from outside it.
   return checkLayerCompatibility(
-      op, destExistence, getSocketExistence(getSrc()),
+      op, destExistence, getLayersFor(getSrc()),
       "routes a socket capability into a destination more gated than its "
       "target; in a build without the destination the target is undriven",
       "layers gating the destination but not the target");
@@ -5155,7 +5151,7 @@ LogicalResult SocketOp::verify() {
   // Data whose type has dropped the color is the form LowerColors leaves.
   // Its type no longer says where it exists, so every read must already sit
   // where the color is enabled.
-  auto existence = getSocketExistence(getCap());
+  auto existence = getLayersFor(getCap());
   for (Operation *user : getData().getUsers())
     if (failed(checkLayerCompatibility(
             user, existence, getAmbientLayersAt(user),
@@ -5203,7 +5199,7 @@ LogicalResult DriveOp::verify() {
   // Where the target exists is read at the value the capability is held as:
   // its type's color and the layer blocks it was declared in.
   auto ambient = getAmbientLayersAt(getOperation());
-  LayerSet color = getSocketExistence(getDest());
+  LayerSet color = getLayersFor(getDest());
   if (failed(checkLayerCompatibility(
           getOperation(), ambient, color,
           "drives a socket from a context more gated than its color; the "
@@ -7307,15 +7303,16 @@ static LogicalResult verifySpelledResultColors(Operation *op) {
                 "for the result to carry";
     operandColor = *joined;
   }
-  if (!operandColor || isColorAtMost(operandColor, getRegionColor(op)))
+  if (!operandColor)
     return success();
 
+  auto region = getColoredExistenceAt(op);
   for (auto result : op->getResults()) {
     auto type = type_dyn_cast<FIRRTLBaseType>(result.getType());
     if (!type)
       continue;
     auto anonType = type.getAnonymousType();
-    if (isColorAtMost(operandColor, getFloorColor(anonType)))
+    if (isColorAtMostExistence(operandColor, getFloorColor(anonType), region))
       continue;
     SmallString<32> path;
     auto leaf = findLeafBelowColor(anonType, operandColor, path);

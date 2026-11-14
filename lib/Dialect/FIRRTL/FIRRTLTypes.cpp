@@ -1300,10 +1300,9 @@ firrtl::mapColors(FIRRTLBaseType type,
   return type_cast<FIRRTLBaseType>(mapColors(FIRRTLType(type), map));
 }
 
-/// Visit every leaf of `type` in order.
 // NOLINTBEGIN(misc-no-recursion)
-static void walkLeafColors(FIRRTLType type,
-                           llvm::function_ref<void(SymbolRefAttr)> visit) {
+void firrtl::walkLeafColors(FIRRTLType type,
+                            llvm::function_ref<void(SymbolRefAttr)> visit) {
   if (auto bundle = type_dyn_cast<BundleType>(type)) {
     for (auto element : bundle)
       walkLeafColors(element.type, visit);

@@ -306,6 +306,11 @@ mapColors(FIRRTLBaseType type,
 /// with no other leaf.  A type with no leaf holds no data and is uncolored.
 bool hasLeaf(FIRRTLType type);
 
+/// Visit the color of every leaf of `type` in order, null for an uncolored
+/// leaf.  The leaves of a vector's element are visited once.
+void walkLeafColors(FIRRTLType type,
+                    llvm::function_ref<void(mlir::SymbolRefAttr)> visit);
+
 /// The floor color of a type: the meet of the colors of its leaves, i.e. the
 /// deepest color the whole value is known to exist under.  Null when any leaf
 /// is uncolored, and null for an aggregate with no leaves.  This is a derived
