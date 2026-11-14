@@ -1427,6 +1427,138 @@ std::optional<SymbolRefAttr> firrtl::getCeilColor(FIRRTLType type) {
   return ceil;
 }
 
+/// Collect the distinct leaf colors of `type`.
+// NOLINTBEGIN(misc-no-recursion)
+static void collectLeafColors(FIRRTLType type, SetVector<Attribute> &colors) {
+  if (auto bundle = type_dyn_cast<BundleType>(type)) {
+    for (auto &element : bundle.getElements())
+      collectLeafColors(element.type, colors);
+    return;
+  }
+  if (auto vector = type_dyn_cast<FVectorType>(type)) {
+    if (vector.getNumElements() != 0)
+      collectLeafColors(vector.getElementType(), colors);
+    return;
+  }
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(type)) {
+    collectLeafColors(alias.getInnerType(), colors);
+    return;
+  }
+  if (auto enumType = type_dyn_cast<FEnumType>(type)) {
+    if (isLeaflessEnum(enumType)) {
+      colors.insert(SymbolRefAttr());
+      return;
+    }
+    for (auto &element : enumType.getElements())
+      collectLeafColors(element.type, colors);
+    return;
+  }
+  colors.insert(getColor(type));
+}
+// NOLINTEND(misc-no-recursion)
+
+SmallVector<SymbolRefAttr> firrtl::getPartitionColors(FIRRTLType type) {
+  SetVector<Attribute> colors;
+  collectLeafColors(type, colors);
+  SmallVector<SymbolRefAttr> result;
+  for (auto color : colors)
+    result.push_back(cast_or_null<SymbolRefAttr>(color));
+  llvm::sort(result, [](SymbolRefAttr lhs, SymbolRefAttr rhs) {
+    if (!lhs)
+      return (bool)rhs;
+    if (!rhs)
+      return false;
+    std::string lhsStr, rhsStr;
+    llvm::raw_string_ostream(lhsStr) << lhs;
+    llvm::raw_string_ostream(rhsStr) << rhs;
+    return lhsStr < rhsStr;
+  });
+  return result;
+}
+
+// NOLINTBEGIN(misc-no-recursion)
+FIRRTLType firrtl::getColorPartition(FIRRTLType type, SymbolRefAttr color) {
+  // A subtree with no colored leaf at all belongs entirely to the uncolored
+  // partition.  This is the case that keeps uncolored aggregates whole, and it
+  // is also what puts probes and properties, which cannot carry a color, on
+  // the uncolored side.
+  if (!type.containsColor())
+    return color ? FIRRTLType() : type;
+
+  if (auto bundle = type_dyn_cast<BundleType>(type)) {
+    SmallVector<BundleType::BundleElement> elements;
+    for (auto &element : bundle.getElements()) {
+      auto projected = getColorPartition(element.type, color);
+      if (!projected)
+        continue;
+      elements.push_back(
+          {element.name, element.isFlip, type_cast<FIRRTLBaseType>(projected)});
+    }
+    if (elements.empty())
+      return {};
+    return BundleType::get(type.getContext(), elements, bundle.isConst());
+  }
+
+  if (auto vector = type_dyn_cast<FVectorType>(type)) {
+    auto projected = getColorPartition(vector.getElementType(), color);
+    if (!projected)
+      return {};
+    return FVectorType::get(type_cast<FIRRTLBaseType>(projected),
+                            vector.getNumElements(), vector.isConst());
+  }
+
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(type)) {
+    auto projected = getColorPartition(alias.getInnerType(), color);
+    if (!projected)
+      return {};
+    // The alias names the whole type.  It only still names what came back if
+    // the partition took everything.
+    if (projected == alias.getInnerType())
+      return alias;
+    return projected;
+  }
+
+  // An enum is one value with one tag, so it goes to one partition whole.
+  // The caller has refused enums whose variants differ in color.
+  if (auto enumType = type_dyn_cast<FEnumType>(type)) {
+    if (getFloorColor(enumType) != color)
+      return {};
+    return enumType.getAllColorDroppedType();
+  }
+
+  // A leaf.
+  auto base = type_cast<FIRRTLBaseType>(type);
+  if (base.getColor() != color)
+    return {};
+  return base.getAllColorDroppedType();
+}
+// NOLINTEND(misc-no-recursion)
+
+// NOLINTBEGIN(misc-no-recursion)
+bool firrtl::containsMixedColorEnum(FIRRTLType type) {
+  if (!type.containsColor())
+    return false;
+  if (auto bundle = type_dyn_cast<BundleType>(type))
+    return llvm::any_of(bundle, [](auto element) {
+      return containsMixedColorEnum(element.type);
+    });
+  if (auto vector = type_dyn_cast<FVectorType>(type))
+    return containsMixedColorEnum(vector.getElementType());
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(type))
+    return containsMixedColorEnum(alias.getInnerType());
+  if (auto enumType = type_dyn_cast<FEnumType>(type))
+    return getCeilColor(enumType) != getFloorColor(enumType);
+  return false;
+}
+// NOLINTEND(misc-no-recursion)
+
+std::string firrtl::getColorSuffix(SymbolRefAttr color) {
+  std::string result = color.getRootReference().str();
+  for (auto nested : color.getNestedReferences())
+    result += "_" + nested.getValue().str();
+  return result;
+}
+
 // NOLINTBEGIN(misc-no-recursion)
 static LogicalResult walkTypePairs(
     FIRRTLType a, FIRRTLType b, SmallString<32> &path, bool flipped,

@@ -322,6 +322,27 @@ mlir::SymbolRefAttr getFloorColor(FIRRTLType type);
 /// colors are incomparable, since the layer hierarchy is a tree.
 std::optional<mlir::SymbolRefAttr> getCeilColor(FIRRTLType type);
 
+/// The colors of the partitions of `type`, in a deterministic order: the
+/// uncolored partition first, then colored partitions by symbol order.  A
+/// leaf belongs to the partition of its color, so the partitions of a type are
+/// disjoint and together cover it.
+SmallVector<mlir::SymbolRefAttr> getPartitionColors(FIRRTLType type);
+
+/// The partition of `type` of color `color`: `type` projected onto the leaves
+/// whose color is exactly `color`, with the color dropped.  Returns a null type
+/// when no leaf of `type` has that color.  An aggregate survives in a partition
+/// when any of its leaves does, which keeps an all-uncolored subtree whole.
+FIRRTLType getColorPartition(FIRRTLType type, mlir::SymbolRefAttr color);
+
+/// Return true if `type` contains an enum whose variants differ in color.  Such
+/// an enum cannot be partitioned: its parts would need a tag each.
+bool containsMixedColorEnum(FIRRTLType type);
+
+/// A short, legal identifier fragment for a color: `@DV::@Trace` becomes
+/// `DV_Trace`.  This is what turns a declaration name into the name of its
+/// part of that color.
+std::string getColorSuffix(mlir::SymbolRefAttr color);
+
 /// Return true if `type` is an enum with more than one variant and no leaf.
 /// Such an enum has a tag, and no leaf for the tag's color to ride on, so it
 /// cannot be colored.

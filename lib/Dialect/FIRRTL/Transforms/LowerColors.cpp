@@ -42,167 +42,19 @@ using namespace firrtl;
 // Type projection
 //===----------------------------------------------------------------------===//
 
-/// Project `type` onto the leaves whose color is exactly `color`, with the
-/// color dropped.  Returns a null type when no leaf of `type` has that color:
-/// the partition is empty and there is nothing to declare for it.
-///
-/// A leaf survives in exactly one partition, so the partitions of a type are
-/// disjoint and together cover it.  An aggregate survives in a partition when
-/// any of its leaves does, which is what keeps an all-uncolored subtree whole
-/// instead of exploding it to leaves the way LowerOpenAggs does.
-// NOLINTBEGIN(misc-no-recursion)
-static FIRRTLType projectType(FIRRTLType type, SymbolRefAttr color) {
-  // A subtree with no colored leaf at all belongs entirely to the uncolored
-  // partition.  This is the case that keeps uncolored aggregates whole, and it
-  // is also what puts probes and properties, which cannot carry a color, on
-  // the uncolored side.
-  if (!type.containsColor())
-    return color ? FIRRTLType() : type;
-
-  if (auto bundle = type_dyn_cast<BundleType>(type)) {
-    SmallVector<BundleType::BundleElement> elements;
-    for (auto &element : bundle.getElements()) {
-      auto projected = projectType(element.type, color);
-      if (!projected)
-        continue;
-      elements.push_back(
-          {element.name, element.isFlip, type_cast<FIRRTLBaseType>(projected)});
-    }
-    if (elements.empty())
-      return {};
-    return BundleType::get(type.getContext(), elements, bundle.isConst());
-  }
-
-  if (auto vector = type_dyn_cast<FVectorType>(type)) {
-    auto projected = projectType(vector.getElementType(), color);
-    if (!projected)
-      return {};
-    return FVectorType::get(type_cast<FIRRTLBaseType>(projected),
-                            vector.getNumElements(), vector.isConst());
-  }
-
-  if (auto alias = type_dyn_cast<BaseTypeAliasType>(type)) {
-    auto projected = projectType(alias.getInnerType(), color);
-    if (!projected)
-      return {};
-    // The alias names the whole type.  It only still names what came back if
-    // the partition took everything.
-    if (projected == alias.getInnerType())
-      return alias;
-    return projected;
-  }
-
-  // An enum is one value with one tag, so it goes to one partition whole.
-  // The caller has refused enums whose variants differ in color.
-  if (auto enumType = type_dyn_cast<FEnumType>(type)) {
-    if (getFloorColor(enumType) != color)
-      return {};
-    return enumType.getAllColorDroppedType();
-  }
-
-  // A leaf.
-  auto base = type_cast<FIRRTLBaseType>(type);
-  if (base.getColor() != color)
-    return {};
-  return base.getAllColorDroppedType();
-}
-// NOLINTEND(misc-no-recursion)
-
-/// Whether `type` contains an enum whose variants differ in color.  Such an
-/// enum cannot be split: its parts would need a tag each.
-// NOLINTBEGIN(misc-no-recursion)
-static bool hasMixedColorEnum(FIRRTLType type) {
-  if (!type.containsColor())
-    return false;
-  if (auto bundle = type_dyn_cast<BundleType>(type))
-    return llvm::any_of(
-        bundle, [](auto element) { return hasMixedColorEnum(element.type); });
-  if (auto vector = type_dyn_cast<FVectorType>(type))
-    return hasMixedColorEnum(vector.getElementType());
-  if (auto alias = type_dyn_cast<BaseTypeAliasType>(type))
-    return hasMixedColorEnum(alias.getInnerType());
-  if (auto enumType = type_dyn_cast<FEnumType>(type))
-    return getCeilColor(enumType) != getFloorColor(enumType);
-  return false;
-}
-// NOLINTEND(misc-no-recursion)
-
-/// Collect the distinct leaf colors of `type`, uncolored first and then in
-/// symbol order, so the partitions of a declaration are visited
-/// deterministically.
-// NOLINTBEGIN(misc-no-recursion)
-static void collectLeafColors(FIRRTLType type, SetVector<Attribute> &colors) {
-  if (auto bundle = type_dyn_cast<BundleType>(type)) {
-    for (auto &element : bundle.getElements())
-      collectLeafColors(element.type, colors);
-    return;
-  }
-  if (auto vector = type_dyn_cast<FVectorType>(type)) {
-    if (vector.getNumElements() != 0)
-      collectLeafColors(vector.getElementType(), colors);
-    return;
-  }
-  if (auto alias = type_dyn_cast<BaseTypeAliasType>(type)) {
-    collectLeafColors(alias.getInnerType(), colors);
-    return;
-  }
-  if (auto enumType = type_dyn_cast<FEnumType>(type)) {
-    if (isLeaflessEnum(enumType)) {
-      colors.insert(SymbolRefAttr());
-      return;
-    }
-    for (auto &element : enumType.getElements())
-      collectLeafColors(element.type, colors);
-    return;
-  }
-  colors.insert(getColor(type));
-}
-// NOLINTEND(misc-no-recursion)
-
-/// The colors of the partitions of `type`, in a deterministic order: the
-/// uncolored partition first, then colored partitions by symbol order.
-static SmallVector<SymbolRefAttr> partitionColors(FIRRTLType type) {
-  SetVector<Attribute> colors;
-  collectLeafColors(type, colors);
-  SmallVector<SymbolRefAttr> result;
-  for (auto color : colors)
-    result.push_back(cast_or_null<SymbolRefAttr>(color));
-  llvm::sort(result, [](SymbolRefAttr lhs, SymbolRefAttr rhs) {
-    if (!lhs)
-      return (bool)rhs;
-    if (!rhs)
-      return false;
-    std::string lhsStr, rhsStr;
-    llvm::raw_string_ostream(lhsStr) << lhs;
-    llvm::raw_string_ostream(rhsStr) << rhs;
-    return lhsStr < rhsStr;
-  });
-  return result;
-}
-
 /// The index element `index` of `bundle` has in the projection of `bundle` onto
 /// `color`, or nullopt when that element does not appear in the partition.
 static std::optional<unsigned> projectedIndex(BundleType bundle, unsigned index,
                                               SymbolRefAttr color) {
   unsigned projected = 0;
   for (auto [i, element] : llvm::enumerate(bundle.getElements())) {
-    if (!projectType(element.type, color))
+    if (!getColorPartition(element.type, color))
       continue;
     if (i == index)
       return projected;
     ++projected;
   }
   return std::nullopt;
-}
-
-/// A short, legal identifier fragment for a color: `@DV::@Trace` becomes
-/// `DV_Trace`.  This is what turns a declaration name into its per-color
-/// sibling's name.
-static std::string colorSuffix(SymbolRefAttr color) {
-  std::string result = color.getRootReference().str();
-  for (auto nested : color.getNestedReferences())
-    result += "_" + nested.getValue().str();
-  return result;
 }
 
 //===----------------------------------------------------------------------===//
@@ -418,7 +270,7 @@ Value ColorSplitter::accessPath(Value root, ArrayRef<unsigned> path,
 
 void ColorSplitter::splitDecl(Operation *op, Value result, FIRRTLType type,
                               StringRef name) {
-  auto colors = partitionColors(type);
+  auto colors = getPartitionColors(type);
 
   // A register exists only where its clock and reset exist, so its color is at
   // least the join of theirs.  That join is a requirement on the DECLARATION,
@@ -465,11 +317,11 @@ void ColorSplitter::splitDecl(Operation *op, Value result, FIRRTLType type,
 
   PartMap parts;
   for (auto color : colors) {
-    auto partType = projectType(type, color);
+    auto partType = getColorPartition(type, color);
     assert(partType && "a partition color came from a leaf of this type");
     auto &builder = builderFor(color);
     std::string partName = color && !name.empty()
-                               ? (name + "_" + colorSuffix(color)).str()
+                               ? (name + "_" + getColorSuffix(color)).str()
                                : name.str();
 
     Value part =
@@ -550,8 +402,8 @@ void ColorSplitter::emitSplitConnect(FConnectLike connect, Value dest,
                                      FIRRTLType srcType,
                                      SmallVectorImpl<unsigned> &path,
                                      bool flipped) {
-  auto destColors = partitionColors(flipped ? srcType : destType);
-  auto srcColors = partitionColors(flipped ? destType : srcType);
+  auto destColors = getPartitionColors(flipped ? srcType : destType);
+  auto srcColors = getPartitionColors(flipped ? destType : srcType);
 
   // Where both sides sit whole inside one partition, the connect stays whole.
   // The source's color is at most the destination's by the gain-only law, so
@@ -663,8 +515,8 @@ void ColorSplitter::splitSubindex(SubindexOp op) {
 void ColorSplitter::splitInvalid(InvalidValueOp op) {
   auto type = type_cast<FIRRTLType>(op.getType());
   PartMap parts;
-  for (auto color : partitionColors(type)) {
-    auto partType = projectType(type, color);
+  for (auto color : getPartitionColors(type)) {
+    auto partType = getColorPartition(type, color);
     auto &builder = builderFor(color);
     parts.push_back(
         {color, InvalidValueOp::create(builder, op.getLoc(), partType)});
@@ -679,7 +531,7 @@ void ColorSplitter::moveExpr(Operation *op) {
     reject(op) << "a probe of colored hardware is not lowered by this pass";
     return;
   }
-  auto colors = partitionColors(type);
+  auto colors = getPartitionColors(type);
   if (colors.size() != 1) {
     reject(op) << "cannot split the result of an expression along color lines";
     return;
@@ -691,7 +543,7 @@ void ColorSplitter::moveExpr(Operation *op) {
     // A split operand of an expression is a whole value, not a partition of
     // one: the join rule gave the result one color, so each operand has one.
     auto operandColors =
-        partitionColors(type_cast<FIRRTLType>(operand.get().getType()));
+        getPartitionColors(type_cast<FIRRTLType>(operand.get().getType()));
     if (operandColors.size() != 1) {
       reject(op) << "an operand of this expression is split across colors";
       return;
@@ -718,7 +570,7 @@ void ColorSplitter::moveStatement(Operation *op) {
       auto type = type_dyn_cast<FIRRTLType>(operand.getType());
       if (!type || !type.containsColor())
         continue;
-      auto operandColors = partitionColors(type);
+      auto operandColors = getPartitionColors(type);
       if (operandColors.size() != 1) {
         reject(op) << "an operand of this statement is split across colors";
         return;
@@ -737,7 +589,7 @@ void ColorSplitter::moveStatement(Operation *op) {
     if (!splitValues.count(operand.get()))
       continue;
     auto operandColors =
-        partitionColors(type_cast<FIRRTLType>(operand.get().getType()));
+        getPartitionColors(type_cast<FIRRTLType>(operand.get().getType()));
     operand.set(partOf(operand.get(), operandColors.front()));
   }
   auto &builder = builderFor(color);
@@ -899,7 +751,7 @@ void ColorSplitter::processOp(Operation &op) {
 
   if (llvm::any_of(op.getResults(), [](Value value) {
         auto type = type_dyn_cast<FIRRTLType>(value.getType());
-        return type && hasMixedColorEnum(type);
+        return type && containsMixedColorEnum(type);
       })) {
     reject(&op) << "an enum whose variants differ in layer color cannot be "
                    "split along color lines";
