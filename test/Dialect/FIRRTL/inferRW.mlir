@@ -344,4 +344,54 @@ firrtl.circuit "TLRAM" {
     }
   }
 
+  // The mask is {q, p}: bit 0 of a cat comes from its last operand.
+  // CHECK-LABEL: firrtl.module @InferUnmaskedCatOrder
+  firrtl.module @InferUnmaskedCatOrder(in %s: !firrtl.uint<1>, in %t: !firrtl.uint<1>) {
+    // CHECK: firrtl.mem
+    // CHECK-SAME: mask: uint<2>
+    %m_w = firrtl.mem Undefined {depth = 2 : i64, name = "m", portNames = ["w"], readLatency = 0 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<2>, mask: uint<2>>
+    %p = firrtl.wire : !firrtl.uint<1>
+    %q = firrtl.wire : !firrtl.uint<1>
+    %0 = firrtl.subfield %m_w[mask] : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<2>, mask: uint<2>>
+    %1 = firrtl.cat %p, %q : (!firrtl.uint<1>, !firrtl.uint<1>) -> !firrtl.uint<2>
+    %2 = firrtl.bits %1 0 to 0 : (!firrtl.uint<2>) -> !firrtl.uint<1>
+    %3 = firrtl.cat %2, %p : (!firrtl.uint<1>, !firrtl.uint<1>) -> !firrtl.uint<2>
+    firrtl.matchingconnect %0, %3 : !firrtl.uint<2>
+    firrtl.matchingconnect %p, %s : !firrtl.uint<1>
+    firrtl.matchingconnect %q, %t : !firrtl.uint<1>
+  }
+
+  // A cat of more than two operands covers every bit of the mask.
+  // CHECK-LABEL: firrtl.module @InferUnmaskedCat3
+  firrtl.module @InferUnmaskedCat3(in %s: !firrtl.uint<1>) {
+    // CHECK: firrtl.mem
+    // CHECK-SAME: mask: uint<1>
+    %m_w = firrtl.mem Undefined {depth = 2 : i64, name = "m", portNames = ["w"], readLatency = 0 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<3>, mask: uint<3>>
+    %x = firrtl.wire : !firrtl.uint<1>
+    %y = firrtl.wire : !firrtl.uint<1>
+    %z = firrtl.wire : !firrtl.uint<1>
+    %0 = firrtl.subfield %m_w[mask] : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<3>, mask: uint<3>>
+    %1 = firrtl.cat %x, %y, %z : (!firrtl.uint<1>, !firrtl.uint<1>, !firrtl.uint<1>) -> !firrtl.uint<3>
+    firrtl.matchingconnect %0, %1 : !firrtl.uint<3>
+    firrtl.matchingconnect %x, %s : !firrtl.uint<1>
+    firrtl.matchingconnect %y, %s : !firrtl.uint<1>
+    firrtl.matchingconnect %z, %s : !firrtl.uint<1>
+  }
+
+  // A constant with unequal bits keeps the mask of every memory that uses it.
+  // CHECK-LABEL: firrtl.module @InferUnmaskedConstReuse
+  firrtl.module @InferUnmaskedConstReuse() {
+    // CHECK: firrtl.mem
+    // CHECK-SAME: mask: uint<2>
+    // CHECK: firrtl.mem
+    // CHECK-SAME: mask: uint<2>
+    %c2_ui2 = firrtl.constant 2 : !firrtl.uint<2>
+    %a_w = firrtl.mem Undefined {depth = 2 : i64, name = "a", portNames = ["w"], readLatency = 0 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<2>, mask: uint<2>>
+    %0 = firrtl.subfield %a_w[mask] : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<2>, mask: uint<2>>
+    firrtl.matchingconnect %0, %c2_ui2 : !firrtl.uint<2>
+    %b_w = firrtl.mem Undefined {depth = 2 : i64, name = "b", portNames = ["w"], readLatency = 0 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<2>, mask: uint<2>>
+    %1 = firrtl.subfield %b_w[mask] : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<2>, mask: uint<2>>
+    firrtl.matchingconnect %1, %c2_ui2 : !firrtl.uint<2>
+  }
+
 }

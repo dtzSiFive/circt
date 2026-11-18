@@ -345,18 +345,18 @@ private:
   }
 
   void handleCatPrimOp(CatPrimOp defOp, SmallVectorImpl<Value> &bits) {
-
-    long lastSize = 0;
-    // Cat the bits of both the operands.
-    for (auto operand : defOp->getOperands()) {
+    // Bit 0 is the least significant bit, which the last operand supplies.
+    size_t lsb = 0;
+    for (auto operand : llvm::reverse(defOp->getOperands())) {
       SmallVectorImpl<Value> &opBits = valueBitsSrc[operand];
       size_t s =
           getBitWidth(type_cast<FIRRTLBaseType>(operand.getType())).value();
       assert(opBits.size() == s);
-      for (long i = lastSize, e = lastSize + s; i != e; ++i)
-        bits[i] = opBits[i - lastSize];
-      lastSize = s;
+      for (size_t i = 0; i != s; ++i)
+        bits[lsb + i] = opBits[i];
+      lsb += s;
     }
+    assert(lsb == bits.size() && "cat operands must cover every result bit");
   }
 
   void handleBitsPrimOp(BitsPrimOp bitsPrim, SmallVectorImpl<Value> &bits) {
@@ -415,13 +415,11 @@ private:
           valueBitsSrc[val].resize_for_overwrite(bitsSize);
           handleBitsPrimOp(bitsPrim, valueBitsSrc[val]);
         } else if (auto constOp = dyn_cast<ConstantOp>(defOp)) {
+          // Only a constant whose bits are all equal is recorded.
           auto constVal = constOp.getValue();
-          valueBitsSrc[val].resize_for_overwrite(bitsSize);
-          if (constVal.isAllOnes() || constVal.isZero()) {
-            for (auto &b : valueBitsSrc[val])
-              b = constOp;
-          } else
+          if (!constVal.isAllOnes() && !constVal.isZero())
             return false;
+          valueBitsSrc[val].assign(bitsSize, constOp.getResult());
         } else if (auto wireOp = dyn_cast<WireOp>(defOp)) {
           if (bitsSize != 1)
             return false;
