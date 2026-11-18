@@ -509,10 +509,8 @@ private:
   }
 
   void inferUnmasked(MemOp &memOp, SmallVector<Operation *> &opsToErase) {
+    // Drop to a 1 bit mask only if every write mask has all bits equal.
     bool isMasked = true;
-
-    // Iterate over all results, and check if the mask field of the result is
-    // connected to a multi-bit constant 1.
     for (const auto &portIt : llvm::enumerate(memOp.getResults())) {
       // Read ports donot have the mask field.
       if (memOp.getPortKind(portIt.index()) == MemOp::PortKind::Read ||
@@ -526,17 +524,16 @@ private:
           auto fName =
               sf.getInput().getType().base().getElementName(sf.getFieldIndex());
           // Check if this is the mask field.
-          if (fName.contains("mask")) {
-            // Already 1 bit, nothing to do.
-            if (sf.getResult().getType().getBitWidthOrSentinel() == 1)
-              continue;
-            // Check what is the mask field directly connected to.
-            // If we can infer that all the bits of the mask are always assigned
-            // the same value, then the memory is unmasked.
-            if (auto maskVal = getConnectSrc(sf))
-              if (areBitsDrivenBySameSource(maskVal))
-                isMasked = false;
-          }
+          if (!fName.contains("mask"))
+            continue;
+          // Already 1 bit, nothing to do.
+          if (sf.getResult().getType().getBitWidthOrSentinel() == 1)
+            return;
+          // Check what is the mask field directly connected to.
+          auto maskVal = getConnectSrc(sf);
+          if (!maskVal || !areBitsDrivenBySameSource(maskVal))
+            return;
+          isMasked = false;
         }
     }
 
@@ -577,16 +574,14 @@ private:
               SubfieldOp::create(builder, newPortVal, oldRes.getFieldIndex());
           auto fName =
               sf.getInput().getType().base().getElementName(sf.getFieldIndex());
-          // Replace all mask fields with a one bit constant 1.
+          // All bits of the old mask are equal, so bit 0 drives the new mask.
           // Replace all other fields with the new port.
           if (fName.contains("mask")) {
             WireOp dummy = WireOp::create(builder, oldRes.getType());
             oldRes->replaceAllUsesWith(dummy);
             MatchingConnectOp::create(
                 builder, sf,
-                ConstantOp::create(builder,
-                                   UIntType::get(builder.getContext(), 1),
-                                   APInt(1, 1)));
+                BitsPrimOp::create(builder, dummy.getResult(), 0, 0));
           } else
             oldRes->replaceAllUsesWith(sf);
 

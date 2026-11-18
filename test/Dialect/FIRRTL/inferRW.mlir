@@ -250,8 +250,11 @@ firrtl.circuit "TLRAM" {
 
       // CHECK: %mem_0_rw = firrtl.mem Undefined  {depth = 16 : i64, name = "mem_0", portNames = ["rw"], prefix = "Foo_", readLatency = 1 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<4>, en: uint<1>, clk: clock, rdata flip: uint<8>, wmode: uint<1>, wdata: uint<8>, wmask: uint<1>>
       // CHECK: %[[v6:.+]] = firrtl.subfield %mem_0_rw[wmask] : !firrtl.bundle<addr: uint<4>, en: uint<1>, clk: clock, rdata flip: uint<8>, wmode: uint<1>, wdata: uint<8>, wmask: uint<1>>
-      // CHECK: %[[c1_ui1:.+]] = firrtl.constant 1 : !firrtl.uint<1>
-      // CHECK: firrtl.matchingconnect %[[v6]], %[[c1_ui1]]
+      // CHECK: %[[mask:.+]] = firrtl.wire : !firrtl.uint<2>
+      // CHECK: %[[bit:.+]] = firrtl.bits %[[mask]] 0 to 0
+      // CHECK: firrtl.matchingconnect %[[v6]], %[[bit]]
+      // CHECK: %[[c3_ui2:.+]] = firrtl.constant 3 : !firrtl.uint<2>
+      // CHECK: firrtl.connect %[[mask]], %[[c3_ui2]]
       %0 = firrtl.subfield %mem_0_MPORT[addr] : !firrtl.bundle<addr: uint<4>, en: uint<1>, clk: clock, data flip: uint<8>>
       firrtl.connect %0, %index2 : !firrtl.uint<4>, !firrtl.uint<4>
       %1 = firrtl.subfield %mem_0_MPORT[en] : !firrtl.bundle<addr: uint<4>, en: uint<1>, clk: clock, data flip: uint<8>>
@@ -308,6 +311,13 @@ firrtl.circuit "TLRAM" {
     %readwritePortA_isWrite_2 = firrtl.wire {name = "readwritePortA_isWrite"} : !firrtl.uint<1>
     %syncreadmem_singleport_readwritePortA_readData_rw = firrtl.mem Undefined {depth = 64 : i64, name = "syncreadmem_singleport", portNames = ["readwritePortA_readData_rw"], readLatency = 1 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<6>, en: uint<1>, clk: clock, rdata flip: uint<10>, wmode: uint<1>, wdata: uint<10>, wmask: uint<5>>
     // CHECK:  %syncreadmem_singleport_readwritePortA_readData_rw = firrtl.mem Undefined {depth = 64 : i64, name = "syncreadmem_singleport", portNames = ["readwritePortA_readData_rw"], readLatency = 1 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<6>, en: uint<1>, clk: clock, rdata flip: uint<10>, wmode: uint<1>, wdata: uint<10>, wmask: uint<1>>
+    // The old mask, all from one wire, drives the 1 bit mask.
+    // CHECK: %[[wmask:.+]] = firrtl.subfield %syncreadmem_singleport_readwritePortA_readData_rw[wmask]
+    // CHECK: %[[mask:.+]] = firrtl.wire : !firrtl.uint<5>
+    // CHECK: %[[bit:.+]] = firrtl.bits %[[mask]] 0 to 0
+    // CHECK: firrtl.matchingconnect %[[wmask]], %[[bit]]
+    // CHECK: %[[cat:.+]] = firrtl.cat {{.+}} -> !firrtl.uint<5>
+    // CHECK: firrtl.matchingconnect %[[mask]], %[[cat]]
     %syncreadmem_singleport_readwritePortA_readData_rw_wmask_x = firrtl.wire : !firrtl.uint<1>
     %syncreadmem_singleport_readwritePortA_readData_rw_wmask_y = firrtl.wire : !firrtl.uint<1>
     %9 = firrtl.subfield %syncreadmem_singleport_readwritePortA_readData_rw[wmask] : !firrtl.bundle<addr: uint<6>, en: uint<1>, clk: clock, rdata flip: uint<10>, wmode: uint<1>, wdata: uint<10>, wmask: uint<5>>
@@ -392,6 +402,25 @@ firrtl.circuit "TLRAM" {
     %b_w = firrtl.mem Undefined {depth = 2 : i64, name = "b", portNames = ["w"], readLatency = 0 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<2>, mask: uint<2>>
     %1 = firrtl.subfield %b_w[mask] : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<2>, mask: uint<2>>
     firrtl.matchingconnect %1, %c2_ui2 : !firrtl.uint<2>
+  }
+
+  // Every write port must have a uniform mask, not just one of them.
+  // CHECK-LABEL: firrtl.module @InferUnmaskedEveryPort
+  firrtl.module @InferUnmaskedEveryPort(in %clock: !firrtl.clock, in %en: !firrtl.uint<1>, in %s: !firrtl.uint<1>, in %t: !firrtl.uint<1>, in %data: !firrtl.uint<2>) {
+    // CHECK: firrtl.mem
+    // CHECK-SAME: mask: uint<2>
+    // CHECK-SAME: mask: uint<2>
+    %m_w, %m_v = firrtl.mem Undefined {depth = 2 : i64, name = "m", portNames = ["w", "v"], readLatency = 0 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<2>, mask: uint<2>>, !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<2>, mask: uint<2>>
+    %x = firrtl.wire : !firrtl.uint<1>
+    %y = firrtl.wire : !firrtl.uint<1>
+    %c3_ui2 = firrtl.constant 3 : !firrtl.uint<2>
+    %0 = firrtl.subfield %m_w[mask] : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<2>, mask: uint<2>>
+    firrtl.matchingconnect %0, %c3_ui2 : !firrtl.uint<2>
+    %1 = firrtl.subfield %m_v[mask] : !firrtl.bundle<addr: uint<1>, en: uint<1>, clk: clock, data: uint<2>, mask: uint<2>>
+    %2 = firrtl.cat %x, %y : (!firrtl.uint<1>, !firrtl.uint<1>) -> !firrtl.uint<2>
+    firrtl.matchingconnect %1, %2 : !firrtl.uint<2>
+    firrtl.matchingconnect %x, %s : !firrtl.uint<1>
+    firrtl.matchingconnect %y, %t : !firrtl.uint<1>
   }
 
 }
