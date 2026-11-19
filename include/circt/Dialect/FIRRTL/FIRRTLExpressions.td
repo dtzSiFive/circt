@@ -33,6 +33,21 @@ def JoinsOperandColors : NativeOpTrait<"JoinsOperandColors"> {
   let cppNamespace = "::circt::firrtl";
 }
 
+// How an expression's operands' layer colors reach its result; see `ColorFlow`.
+// Every expression has exactly one, which its base class checks when compiled.
+def ColorFlowAll : NativeOpTrait<"ColorFlowAll"> {
+  let cppNamespace = "::circt::firrtl";
+}
+def ColorFlowElement : NativeOpTrait<"ColorFlowElement"> {
+  let cppNamespace = "::circt::firrtl";
+}
+def ColorFlowChoice : NativeOpTrait<"ColorFlowChoice"> {
+  let cppNamespace = "::circt::firrtl";
+}
+def ColorFlowLeafwise : NativeOpTrait<"ColorFlowLeafwise"> {
+  let cppNamespace = "::circt::firrtl";
+}
+
 // A common base class for operations that implement type inference and parsed
 // argument validation.
 class FIRRTLExprOp<string mnemonic, list<Trait> traits = []> :
@@ -93,6 +108,21 @@ class FIRRTLExprOp<string mnemonic, list<Trait> traits = []> :
           return false;
       }
       return true;
+    }
+
+    /// How this op's operands' layer colors reach its result.
+    static constexpr ColorFlow getColorFlow() {
+      static_assert(hasTrait<ColorFlowAll>() + hasTrait<ColorFlowElement>() +
+                        hasTrait<ColorFlowChoice>() +
+                        hasTrait<ColorFlowLeafwise>() == 1,
+                    "an expression must have exactly one color flow trait");
+      if (hasTrait<ColorFlowElement>())
+        return ColorFlow::Element;
+      if (hasTrait<ColorFlowChoice>())
+        return ColorFlow::Choice;
+      if (hasTrait<ColorFlowLeafwise>())
+        return ColorFlow::Leafwise;
+      return ColorFlow::All;
     }
   }];
 }
@@ -263,7 +293,8 @@ def InvalidValueOp : FIRRTLOp<"invalidvalue",
   let assemblyFormat = "attr-dict `:` qualified(type($result))";
 }
 
-class BaseSubfieldOp<string name, Type btype, Type rtype> : FIRRTLExprOp<name> {
+class BaseSubfieldOp<string name, Type btype, Type rtype>
+    : FIRRTLExprOp<name, [ColorFlowElement]> {
   let summary = "Extract a subfield of another value";
   let description = [{
     The subfield expression refers to a subelement of an expression with a
@@ -328,7 +359,7 @@ def SubfieldOp : BaseSubfieldOp<"subfield", BundleType, FIRRTLBaseType> {
 }
 def OpenSubfieldOp : BaseSubfieldOp<"opensubfield", OpenBundleType, FIRRTLType>;
 
-def SubindexOp : FIRRTLExprOp<"subindex"> {
+def SubindexOp : FIRRTLExprOp<"subindex", [ColorFlowElement]> {
   let summary = "Extract an element of a vector value";
   let description = [{
     The subindex expression statically refers, by index, to a subelement
@@ -372,7 +403,7 @@ def SubindexOp : FIRRTLExprOp<"subindex"> {
   }];
 }
 
-def OpenSubindexOp : FIRRTLExprOp<"opensubindex"> {
+def OpenSubindexOp : FIRRTLExprOp<"opensubindex", [ColorFlowElement]> {
   let summary = "Extract an element of a vector value";
   let description = [{
     The subindex expression statically refers, by index, to a subelement
@@ -415,7 +446,7 @@ def OpenSubindexOp : FIRRTLExprOp<"opensubindex"> {
   }];
 }
 
-def SubaccessOp : FIRRTLExprOp<"subaccess"> {
+def SubaccessOp : FIRRTLExprOp<"subaccess", [ColorFlowElement]> {
   let summary = "Extract a dynamic element of a vector value";
   let description = [{
     The subaccess expression dynamically refers to a subelement of a
@@ -449,7 +480,7 @@ def SubaccessOp : FIRRTLExprOp<"subaccess"> {
   }];
 }
 
-def IsTagOp : FIRRTLExprOp<"istag"> {
+def IsTagOp : FIRRTLExprOp<"istag", [ColorFlowAll]> {
   let summary = "Test the active variant of an enumeration";
   let description = [{
     This operation is used to test the active variant of an enumeration. The
@@ -489,7 +520,7 @@ def IsTagOp : FIRRTLExprOp<"istag"> {
   }];
 }
 
-def SubtagOp : FIRRTLExprOp<"subtag"> {
+def SubtagOp : FIRRTLExprOp<"subtag", [ColorFlowElement]> {
   let summary = "Extract an element of a enum value";
   let description = [{
     The subtag expression refers to a subelement of a
@@ -526,7 +557,8 @@ def SubtagOp : FIRRTLExprOp<"subtag"> {
   }];
 }
 
-def TagExtractOp : FIRRTLExprOp<"tagextract", [InferTypeOpInterface]> {
+def TagExtractOp : FIRRTLExprOp<"tagextract", [InferTypeOpInterface,
+                                                ColorFlowAll]> {
   let summary = "Extract the tag from a value";
   let description = [{
     The tagextract expression returns the binary value of the current tag of an
@@ -556,7 +588,7 @@ def TagExtractOp : FIRRTLExprOp<"tagextract", [InferTypeOpInterface]> {
   }];
 }
 
-def MultibitMuxOp : FIRRTLExprOp<"multibit_mux"> {
+def MultibitMuxOp : FIRRTLExprOp<"multibit_mux", [ColorFlowChoice]> {
   let summary = "Multibit multiplexer";
   let description = [{
     The multibit mux expression dynamically selects operands. The
@@ -635,7 +667,7 @@ class BinaryPrimOp<string mnemonic, Type lhsType, Type rhsType, Type resultType,
 class IntBinaryPrimOp<string mnemonic, Type resultType,
                       list<Trait> traits = []> :
    BinaryPrimOp<mnemonic, IntType, IntType, resultType,
-                traits # [SameOperandsIntTypeKind]>;
+                traits # [SameOperandsIntTypeKind, ColorFlowAll]>;
 
 let inferType = "impl::inferAddSubResult" in {
   let hasCanonicalizer = true in {
@@ -672,11 +704,14 @@ let inferType = "impl::inferBitwiseResult" in {
 let inferType = "impl::inferElementwiseResult" in
 let hasFolder = 0 in {
   def ElementwiseAndPrimOp : BinaryPrimOp<"elementwise_and", 1DVecIntType,
-                                1DVecIntType, 1DVecUIntType, [Commutative]>;
+                                1DVecIntType, 1DVecUIntType,
+                                [Commutative, ColorFlowLeafwise]>;
   def ElementwiseOrPrimOp  : BinaryPrimOp<"elementwise_or", 1DVecIntType,
-                                1DVecIntType, 1DVecUIntType, [Commutative]>;
+                                1DVecIntType, 1DVecUIntType,
+                                [Commutative, ColorFlowLeafwise]>;
   def ElementwiseXorPrimOp : BinaryPrimOp<"elementwise_xor", 1DVecUIntType,
-                                1DVecIntType, 1DVecUIntType, [Commutative]>;
+                                1DVecIntType, 1DVecUIntType,
+                                [Commutative, ColorFlowLeafwise]>;
 }
 
 // Comparison Operations
@@ -693,7 +728,7 @@ let inferType = "impl::inferComparisonResult" in {
   }
 }
 
-def CatPrimOp : FIRRTLExprOp<"cat"> {
+def CatPrimOp : FIRRTLExprOp<"cat", [ColorFlowAll]> {
   let arguments = (ins Variadic<IntType>:$inputs);
   let results = (outs UIntType:$result);
 
@@ -703,20 +738,23 @@ def CatPrimOp : FIRRTLExprOp<"cat"> {
   let hasCanonicalizer = 1;
 }
 
-def DShlPrimOp  : BinaryPrimOp<"dshl", IntType, UIntType, IntType>  {
+def DShlPrimOp  : BinaryPrimOp<"dshl", IntType, UIntType, IntType,
+                                [ColorFlowAll]> {
   let description = [{
     A dynamic shift left operation. The width of `$result` is expanded to
     `width($lhs) + 1 << width($rhs) - 1`.
   }];
   let hasCanonicalizer = true;
 }
-def DShlwPrimOp : BinaryPrimOp<"dshlw", IntType, UIntType, IntType> {
+def DShlwPrimOp : BinaryPrimOp<"dshlw", IntType, UIntType, IntType,
+                                [ColorFlowAll]> {
   let description = [{
     A dynamic shift left operation same as 'dshl' but with different width rule.
     The width of `$result` is equal to `$lhs`.
   }];
 }
-def DShrPrimOp  : BinaryPrimOp<"dshr", IntType, UIntType, IntType> {
+def DShrPrimOp  : BinaryPrimOp<"dshr", IntType, UIntType, IntType,
+                                [ColorFlowAll]> {
   let hasCanonicalizer = true;
 }
 
@@ -763,38 +801,44 @@ class UnaryPrimOp<string mnemonic, Type srcType, Type resultType,
 
 }
 
-def SizeOfIntrinsicOp : UnaryPrimOp<"int.sizeof", FIRRTLBaseType, UInt32Type>;
+def SizeOfIntrinsicOp : UnaryPrimOp<"int.sizeof", FIRRTLBaseType, UInt32Type,
+                                    [ColorFlowAll]>;
 
 let hasCanonicalizer=1 in {
-  def AsSIntPrimOp : UnaryPrimOp<"asSInt", FIRRTLBaseType, SIntType>;
-  def AsUIntPrimOp : UnaryPrimOp<"asUInt", FIRRTLBaseType, UIntType>;
-  def CvtPrimOp : UnaryPrimOp<"cvt", IntType, SIntType>;
+  def AsSIntPrimOp : UnaryPrimOp<"asSInt", FIRRTLBaseType, SIntType,
+                                 [ColorFlowAll]>;
+  def AsUIntPrimOp : UnaryPrimOp<"asUInt", FIRRTLBaseType, UIntType,
+                                 [ColorFlowAll]>;
+  def CvtPrimOp : UnaryPrimOp<"cvt", IntType, SIntType, [ColorFlowAll]>;
 }
 def AsAsyncResetPrimOp
-  : UnaryPrimOp<"asAsyncReset", OneBitCastableType, AsyncResetType>;
-def AsResetPrimOp : UnaryPrimOp<"asReset", UInt1Type, ResetType>;
-def AsClockPrimOp : UnaryPrimOp<"asClock", OneBitCastableType, ClockType>;
-def NegPrimOp : UnaryPrimOp<"neg", IntType, SIntType>;
+  : UnaryPrimOp<"asAsyncReset", OneBitCastableType, AsyncResetType,
+                [ColorFlowAll]>;
+def AsResetPrimOp : UnaryPrimOp<"asReset", UInt1Type, ResetType,
+                                [ColorFlowAll]>;
+def AsClockPrimOp : UnaryPrimOp<"asClock", OneBitCastableType, ClockType,
+                                [ColorFlowAll]>;
+def NegPrimOp : UnaryPrimOp<"neg", IntType, SIntType, [ColorFlowAll]>;
 let hasCanonicalizer = true in
-def NotPrimOp : UnaryPrimOp<"not", IntType, UIntType>;
+def NotPrimOp : UnaryPrimOp<"not", IntType, UIntType, [ColorFlowAll]>;
 
 let inferType = "impl::inferReductionResult" in {
   let hasCanonicalizer = 1 in {
-    def AndRPrimOp : UnaryPrimOp<"andr", IntType, UInt1Type> {
+    def AndRPrimOp : UnaryPrimOp<"andr", IntType, UInt1Type, [ColorFlowAll]> {
       let description = [{
         Horizontally reduce a value to one bit, using the 'and' operation to merge
         bits.  `andr(x)` is equivalent to `concat(x, 1b1) == ~0`.  As such, it
         returns 1 for zero-bit-wide operands.
       }];
     }
-    def OrRPrimOp : UnaryPrimOp<"orr", IntType, UInt1Type> {
+    def OrRPrimOp : UnaryPrimOp<"orr", IntType, UInt1Type, [ColorFlowAll]> {
       let description = [{
         Horizontally reduce a value to one bit, using the 'or' operation to merge
         bits.  `orr(x)` is equivalent to `concat(x, 1b0) != 0`.  As such, it
         returns 0 for zero-bit-wide operands.
       }];
     }
-    def XorRPrimOp : UnaryPrimOp<"xorr", IntType, UInt1Type> {
+    def XorRPrimOp : UnaryPrimOp<"xorr", IntType, UInt1Type, [ColorFlowAll]> {
       let description = [{
         Horizontally reduce a value to one bit, using the 'xor' operation to merge
         bits.  `xorr(x)` is equivalent to `popcount(concat(x, 1b0)) & 1`.  As
@@ -808,7 +852,7 @@ let inferType = "impl::inferReductionResult" in {
 // Other Operations
 //===----------------------------------------------------------------------===//
 
-def BitsPrimOp : PrimOp<"bits"> {
+def BitsPrimOp : PrimOp<"bits", [ColorFlowAll]> {
   let arguments = (ins IntType:$input, I32Attr:$hi, I32Attr:$lo);
   let results = (outs UIntType:$result);
 
@@ -841,7 +885,7 @@ def BitsPrimOp : PrimOp<"bits"> {
   let hasCanonicalizer = true;
 }
 
-def HeadPrimOp : PrimOp<"head"> {
+def HeadPrimOp : PrimOp<"head", [ColorFlowAll]> {
   let arguments = (ins IntType:$input, I32Attr:$amount);
   let results = (outs UIntType:$result);
 
@@ -867,7 +911,7 @@ def HeadPrimOp : PrimOp<"head"> {
   let hasCanonicalizeMethod = true;
 }
 
-def MuxPrimOp : PrimOp<"mux"> {
+def MuxPrimOp : PrimOp<"mux", [ColorFlowChoice]> {
   let arguments = (ins UIntLTE1OrUnsizedType:$sel, PassiveType:$high,
                        PassiveType:$low);
   let results = (outs PassiveType:$result);
@@ -895,7 +939,7 @@ def MuxPrimOp : PrimOp<"mux"> {
   let hasCanonicalizer = true;
 }
 
-def PadPrimOp : PrimOp<"pad"> {
+def PadPrimOp : PrimOp<"pad", [ColorFlowAll]> {
   let arguments = (ins IntType:$input, I32Attr:$amount);
   let results = (outs IntType:$result);
 
@@ -925,7 +969,7 @@ def PadPrimOp : PrimOp<"pad"> {
   }];
 }
 
-class ShiftPrimOp<string mnemonic> : PrimOp<mnemonic> {
+class ShiftPrimOp<string mnemonic> : PrimOp<mnemonic, [ColorFlowAll]> {
   let arguments = (ins IntType:$input, I32Attr:$amount);
   let results = (outs IntType:$result);
 
@@ -967,7 +1011,7 @@ def ShrPrimOp : ShiftPrimOp<"shr"> {
   let hasCanonicalizeMethod = true;
 }
 
-def TailPrimOp : PrimOp<"tail"> {
+def TailPrimOp : PrimOp<"tail", [ColorFlowAll]> {
   let arguments = (ins IntType:$input, I32Attr:$amount);
   let results = (outs UIntType:$result);
 
@@ -1003,7 +1047,7 @@ def TailPrimOp : PrimOp<"tail"> {
 // Target Specific Intrinsics
 //===----------------------------------------------------------------------===//
 
-def Mux2CellIntrinsicOp : PrimOp<"int.mux2cell"> {
+def Mux2CellIntrinsicOp : PrimOp<"int.mux2cell", [ColorFlowChoice]> {
   let summary = [{
     an intrinsic lowered into 2-to-1 MUX cell in synthesis tools.
   }];
@@ -1024,7 +1068,7 @@ def Mux2CellIntrinsicOp : PrimOp<"int.mux2cell"> {
     "`(` operands `)` attr-dict `:` functional-type(operands, $result)";
 }
 
-def Mux4CellIntrinsicOp : PrimOp<"int.mux4cell"> {
+def Mux4CellIntrinsicOp : PrimOp<"int.mux4cell", [ColorFlowChoice]> {
   let summary = [{
     an intrinsic lowered into 4-to-1 MUX cell in synthesis tools.
   }];
@@ -1503,7 +1547,7 @@ def DoubleConstantOp : FIRRTLOp<"double", [Pure, ConstantLike]> {
 
 class IntegerBinaryPrimOp<string mnemonic, list<Trait> traits = []> :
    BinaryPrimOp<mnemonic, FIntegerType, FIntegerType, FIntegerType,
-                [Pure, SameOperandsAndResultType] # traits> {
+                [Pure, SameOperandsAndResultType, ColorFlowAll] # traits> {
   // We use the standard inferReturnTypes from SameOperandsAndResultType.
   let inferReturnTypesDecl = "";
 
@@ -1612,7 +1656,7 @@ def IntegerOrOp : IntegerBinaryPrimOp<"integer.or", [Commutative]> {
 
 class IntegerUnaryPrimOp<string mnemonic> :
     UnaryPrimOp<mnemonic, FIntegerType, FIntegerType,
-                [Pure, SameOperandsAndResultType]> {
+                [Pure, SameOperandsAndResultType, ColorFlowAll]> {
   let inferReturnTypesDecl = "";
   let inferType = "getFIntegerType";
 
@@ -1682,7 +1726,7 @@ def PropEqOp : FIRRTLOp<"prop.eq", [Pure, AllTypesMatch<["lhs", "rhs"]>]> {
 
 class BoolBinaryPrimOp<string mnemonic, list<Trait> traits = []> :
     BinaryPrimOp<mnemonic, BoolType, BoolType, BoolType,
-                 [Pure, SameOperandsAndResultType] # traits> {
+                 [Pure, SameOperandsAndResultType, ColorFlowAll] # traits> {
   // We use the standard inferReturnTypes from SameOperandsAndResultType.
   let inferReturnTypesDecl = "";
 
@@ -1811,7 +1855,8 @@ def RefCastOp : FIRRTLOp<"ref.cast",
 }
 
 def RefResolveOp: FIRRTLExprOp<"ref.resolve",
-                              [RefTypeConstraint<"ref","result">]> {
+                              [RefTypeConstraint<"ref","result">,
+                               ColorFlowElement]> {
   let summary = "FIRRTL Resolve a Reference";
   let description = [{
     Resolve a remote reference for reading a remote value.
@@ -1828,7 +1873,8 @@ def RefResolveOp: FIRRTLExprOp<"ref.resolve",
   let assemblyFormat = "$ref attr-dict `:` qualified(type($ref))";
 }
 
-def RefSendOp: FIRRTLExprOp<"ref.send", [RefResultTypeConstraint<"base", "result">]> {
+def RefSendOp: FIRRTLExprOp<"ref.send", [RefResultTypeConstraint<"base", "result">,
+                                         ColorFlowElement]> {
   let summary = "FIRRTL Send through Reference";
   let description = [{
     Endpoint of a remote reference. Send a value through a reference
@@ -1926,7 +1972,7 @@ def SocketOp : FIRRTLOp<"socket", [HasCustomSSAName, FNamableOp,
   }];
 }
 
-def RefSubOp : FIRRTLExprOp<"ref.sub"> {
+def RefSubOp : FIRRTLExprOp<"ref.sub", [ColorFlowElement]> {
   let summary = "Extract an element of an aggregate RefType value";
   let description = [{
     The refsub expression statically refers, by index, to a sub-element

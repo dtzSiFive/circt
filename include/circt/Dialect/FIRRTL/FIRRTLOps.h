@@ -134,6 +134,26 @@ bool hasDontTouch(Operation *op);
 /// which does likely not dominate the original value.
 MatchingConnectOp getSingleConnectUserOf(Value value);
 
+/// How the layer colors of an expression's operands reach its result's leaves.
+/// This is the op's data path: a leaf exists only where every leaf it is
+/// computed from exists.
+/// Every expression declares one, with the trait of the same name.
+enum class ColorFlow {
+  /// Every leaf of every operand reaches every leaf of the result.
+  All,
+  /// The result is the first operand or one of its elements.
+  /// Its inferred type is that part of the first operand's type, colors
+  /// included, so the first operand adds nothing to it.
+  /// Every other operand reaches every leaf of the result.
+  Element,
+  /// The result is one of the operands after the first, chosen by the first.
+  /// Each of those reaches the result leaf for leaf.
+  /// The first reaches every leaf of the result.
+  Choice,
+  /// Every operand reaches the result leaf for leaf.
+  Leafwise,
+};
+
 // Out-of-line implementation of various trait verification methods and
 // functions commonly used among operations.
 namespace impl {
@@ -175,6 +195,25 @@ public:
 template <typename ConcreteOp>
 class JoinsOperandColors
     : public OpTrait::TraitBase<ConcreteOp, JoinsOperandColors> {};
+
+/// Declares `ColorFlow::All` for an expression.
+template <typename ConcreteOp>
+class ColorFlowAll : public OpTrait::TraitBase<ConcreteOp, ColorFlowAll> {};
+
+/// Declares `ColorFlow::Element` for an expression.
+template <typename ConcreteOp>
+class ColorFlowElement
+    : public OpTrait::TraitBase<ConcreteOp, ColorFlowElement> {};
+
+/// Declares `ColorFlow::Choice` for an expression.
+template <typename ConcreteOp>
+class ColorFlowChoice : public OpTrait::TraitBase<ConcreteOp, ColorFlowChoice> {
+};
+
+/// Declares `ColorFlow::Leafwise` for an expression.
+template <typename ConcreteOp>
+class ColorFlowLeafwise
+    : public OpTrait::TraitBase<ConcreteOp, ColorFlowLeafwise> {};
 
 // This is a summary of a FIRRTL::MemOp. It defines the relevant properties of
 // the FIRRTL memory, and can be constructed by parsing its attributes.
