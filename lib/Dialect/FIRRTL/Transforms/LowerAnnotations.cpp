@@ -957,13 +957,15 @@ LogicalResult LowerAnnotationsPass::solveWiringProblems(ApplyState &state) {
 
       // Otherwise they must be identical or FIRRTL type-equivalent
       // (connectable).
+      // Colors are checked on the connects this builds, where they are placed.
       if (sourceFType != sinkFType &&
-          !areTypesEquivalent(sinkFType, sourceFType)) {
+          !areTypesEquivalentIgnoringColors(sinkFType, sourceFType)) {
         // Support tapping mixed alignment -> passive , emulate probe behavior.
         if (auto sourceBaseType = dyn_cast<FIRRTLBaseType>(sourceFType);
             problem.refTypeUsage == WiringProblem::RefTypeUsage::Prefer &&
             sourceBaseType &&
-            areTypesEquivalent(sinkFType, sourceBaseType.getPassiveType())) {
+            areTypesEquivalentIgnoringColors(sinkFType,
+                                             sourceBaseType.getPassiveType())) {
           // Change "sourceType" to the passive version that's type-equivalent,
           // this will be used for wiring on the "up" side.
           // This relies on `emitConnect` supporting connecting to the passive

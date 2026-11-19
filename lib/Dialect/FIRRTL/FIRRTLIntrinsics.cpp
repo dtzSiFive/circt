@@ -177,7 +177,8 @@ FailureOr<size_t> IntrinsicLowerings::lower(FModuleOp mod,
     if (!inputType)
       return {};
 
-    if (!areTypesEquivalent(resultType, inputType) ||
+    // Colors are checked on the connect this builds, where it is placed.
+    if (!areTypesEquivalentIgnoringColors(resultType, inputType) ||
         !isTypeLarger(resultType, inputType))
       return {};
 

@@ -4916,7 +4916,8 @@ ParseResult FIRStmtParser::parseConnect() {
     return mlir::emitError(locationProcessor.getLoc(*this, loc),
                            "cannot connect types containing references");
 
-  if (!areTypesEquivalent(lhsType, rhsType))
+  // The connect's verifier checks colors, knowing where both sides are.
+  if (!areTypesEquivalentIgnoringColors(lhsType, rhsType))
     return mlir::emitError(locationProcessor.getLoc(*this, loc),
                            "cannot connect non-equivalent type ")
            << rhsType << " to " << lhsType;
@@ -5196,7 +5197,8 @@ ParseResult FIRStmtParser::parseLeadingExpStmt(Value lhs) {
     return mlir::emitError(locationProcessor.getLoc(*this, loc),
                            "cannot connect types containing references");
 
-  if (!areTypesEquivalent(lhsType, rhsType))
+  // The connect's verifier checks colors, knowing where both sides are.
+  if (!areTypesEquivalentIgnoringColors(lhsType, rhsType))
     return mlir::emitError(locationProcessor.getLoc(*this, loc),
                            "cannot connect non-equivalent type ")
            << rhsType << " to " << lhsType;

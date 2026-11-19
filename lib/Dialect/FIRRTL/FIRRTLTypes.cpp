@@ -1675,6 +1675,11 @@ bool firrtl::hasZeroBitWidth(FIRRTLType type) {
 }
 // NOLINTEND(misc-no-recursion)
 
+static bool areTypesEquivalentImpl(FIRRTLType destFType, FIRRTLType srcFType,
+                                   bool destOuterTypeIsConst,
+                                   bool srcOuterTypeIsConst,
+                                   bool requireSameWidths, bool compareColors);
+
 /// Helper to implement the equivalence logic for a pair of bundle elements.
 /// Note that the FIRRTL spec requires bundle elements to have the same
 /// orientation, but this only compares their passive types. The FIRRTL dialect
@@ -1684,7 +1689,8 @@ static bool areBundleElementsEquivalent(BundleType::BundleElement destElement,
                                         BundleType::BundleElement srcElement,
                                         bool destOuterTypeIsConst,
                                         bool srcOuterTypeIsConst,
-                                        bool requiresSameWidth) {
+                                        bool requiresSameWidth,
+                                        bool compareColors) {
   if (destElement.name != srcElement.name)
     return false;
   if (destElement.isFlip != srcElement.isFlip)
@@ -1695,19 +1701,35 @@ static bool areBundleElementsEquivalent(BundleType::BundleElement destElement,
     std::swap(destOuterTypeIsConst, srcOuterTypeIsConst);
   }
 
-  return areTypesEquivalent(destElement.type, srcElement.type,
-                            destOuterTypeIsConst, srcOuterTypeIsConst,
-                            requiresSameWidth);
+  return areTypesEquivalentImpl(destElement.type, srcElement.type,
+                                destOuterTypeIsConst, srcOuterTypeIsConst,
+                                requiresSameWidth, compareColors);
 }
 
-/// Returns whether the two types are equivalent.  This implements the exact
-/// definition of type equivalence in the FIRRTL spec.  If the types being
-/// compared have any outer flips that encode FIRRTL module directions (input or
-/// output), these should be stripped before using this method.
-bool firrtl::areTypesEquivalent(FIRRTLType destFType, FIRRTLType srcFType,
+bool firrtl::areTypesEquivalent(FIRRTLType destType, FIRRTLType srcType,
                                 bool destOuterTypeIsConst,
                                 bool srcOuterTypeIsConst,
                                 bool requireSameWidths) {
+  return areTypesEquivalentImpl(destType, srcType, destOuterTypeIsConst,
+                                srcOuterTypeIsConst, requireSameWidths,
+                                /*compareColors=*/true);
+}
+
+bool firrtl::areTypesEquivalentIgnoringColors(FIRRTLType destType,
+                                              FIRRTLType srcType,
+                                              bool destOuterTypeIsConst,
+                                              bool srcOuterTypeIsConst,
+                                              bool requireSameWidths) {
+  return areTypesEquivalentImpl(destType, srcType, destOuterTypeIsConst,
+                                srcOuterTypeIsConst, requireSameWidths,
+                                /*compareColors=*/false);
+}
+
+/// Type equivalence, comparing layer colors if `compareColors`.
+static bool areTypesEquivalentImpl(FIRRTLType destFType, FIRRTLType srcFType,
+                                   bool destOuterTypeIsConst,
+                                   bool srcOuterTypeIsConst,
+                                   bool requireSameWidths, bool compareColors) {
   auto destType = type_dyn_cast<FIRRTLBaseType>(destFType);
   auto srcType = type_dyn_cast<FIRRTLBaseType>(srcFType);
 
@@ -1723,9 +1745,9 @@ bool firrtl::areTypesEquivalent(FIRRTLType destFType, FIRRTLType srcFType,
   auto srcVectorType = type_dyn_cast<FVectorType>(srcType);
   if (destVectorType && srcVectorType)
     return destVectorType.getNumElements() == srcVectorType.getNumElements() &&
-           areTypesEquivalent(destVectorType.getElementType(),
-                              srcVectorType.getElementType(), destIsConst,
-                              srcIsConst, requireSameWidths);
+           areTypesEquivalentImpl(destVectorType.getElementType(),
+                                  srcVectorType.getElementType(), destIsConst,
+                                  srcIsConst, requireSameWidths, compareColors);
 
   // Bundle types can be connected if they have the same size, element names,
   // and element types.
@@ -1742,7 +1764,8 @@ bool firrtl::areTypesEquivalent(FIRRTLType destFType, FIRRTLType srcFType,
       auto destElement = destElements[i];
       auto srcElement = srcElements[i];
       if (!areBundleElementsEquivalent(destElement, srcElement, destIsConst,
-                                       srcIsConst, requireSameWidths))
+                                       srcIsConst, requireSameWidths,
+                                       compareColors))
         return false;
     }
     return true;
@@ -1763,8 +1786,8 @@ bool firrtl::areTypesEquivalent(FIRRTLType destFType, FIRRTLType srcFType,
         return false;
       // Enumeration types can only be connected if the inner types have the
       // same width.
-      if (!areTypesEquivalent(dst.type, src.type, destIsConst, srcIsConst,
-                              true))
+      if (!areTypesEquivalentImpl(dst.type, src.type, destIsConst, srcIsConst,
+                                  true, compareColors))
         return false;
     }
     return true;
@@ -1772,6 +1795,10 @@ bool firrtl::areTypesEquivalent(FIRRTLType destFType, FIRRTLType srcFType,
 
   // Ground type connections must be const compatible.
   if (destIsConst && !srcIsConst)
+    return false;
+
+  // A source leaf may gain color, never lose it.
+  if (compareColors && !isColorAtMost(srcType.getColor(), destType.getColor()))
     return false;
 
   // Reset types can be driven by UInt<1>, AsyncReset, or Reset types.
@@ -1790,9 +1817,7 @@ bool firrtl::areTypesEquivalent(FIRRTLType destFType, FIRRTLType srcFType,
     destType = destType.getWidthlessType();
 
   // Ground types can be connected if their constless, colorless types are the
-  // same.  Colors are deliberately not part of equivalence: gain-only is
-  // directional, so an uncolored source driving a colored sink is legal, and
-  // that is checked at the connect instead.
+  // same.  Their colors were compared above.
   return destType.getConstType(false).getAllColorDroppedType() ==
          srcType.getConstType(false).getAllColorDroppedType();
 }

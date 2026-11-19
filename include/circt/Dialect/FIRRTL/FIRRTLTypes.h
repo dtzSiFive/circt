@@ -378,14 +378,31 @@ bool preservesColors(Type oldType, Type newType);
 /// Return true if the type has zero bit width.
 bool hasZeroBitWidth(FIRRTLType type);
 
-/// Returns whether the two types are equivalent.  This implements the exact
-/// definition of type equivalence in the FIRRTL spec.  If the types being
-/// compared have any outer flips that encode FIRRTL module directions (input or
-/// output), these should be stripped before using this method.
+/// Returns whether a value of `srcType` may be written to a destination of
+/// `destType`.  This implements the definition of type equivalence in the
+/// FIRRTL spec, with two directional rules on the leaves.  A 'const'
+/// destination leaf takes only a 'const' source leaf.  The layer color of a
+/// source leaf must be at most the color of the destination leaf it reaches:
+/// data may gain color, never lose it, and sibling colors reach neither way.  A
+/// flipped field is written the other way, so both rules swap sides on it.  If
+/// the types being compared have any outer flips that encode FIRRTL module
+/// directions (input or output), these should be stripped before using this
+/// method.
 bool areTypesEquivalent(FIRRTLType destType, FIRRTLType srcType,
                         bool destOuterTypeIsConst = false,
                         bool srcOuterTypeIsConst = false,
                         bool requireSameWidths = false);
+
+/// Returns whether the two types are equivalent as `areTypesEquivalent` says,
+/// except that layer colors are not compared.  This is for a write whose colors
+/// depend on where its two sides are declared and where it is, which a type
+/// cannot see: hardware declared in a layerblock exists only where the layer
+/// does, whatever its type says, so a destination there may take more color
+/// than its type carries.  A caller checks those colors itself.
+bool areTypesEquivalentIgnoringColors(FIRRTLType destType, FIRRTLType srcType,
+                                      bool destOuterTypeIsConst = false,
+                                      bool srcOuterTypeIsConst = false,
+                                      bool requireSameWidths = false);
 
 /// Returns true if two types are weakly equivalent.  See the FIRRTL spec,
 /// Section 4.6, for a full definition of this.  Roughly, the oriented types

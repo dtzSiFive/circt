@@ -76,6 +76,82 @@ TEST(TypesTest, ClassInputElements) {
   EXPECT_EQ(llvm::to_vector(allInputs.getInputElements()), inputs);
 }
 
+TEST(TypesTest, EquivalenceComparesColors) {
+  MLIRContext context;
+  context.loadDialect<FIRRTLDialect>();
+  auto a = SymbolRefAttr::get(&context, "A");
+  auto ab = SymbolRefAttr::get(&context, "A",
+                               {FlatSymbolRefAttr::get(&context, "B")});
+  auto c = SymbolRefAttr::get(&context, "C");
+  auto u8 = UIntType::get(&context, 8);
+  auto u4 = UIntType::get(&context, 4);
+  auto colored = [](FIRRTLBaseType type, SymbolRefAttr color) {
+    return type.getColorType(color);
+  };
+
+  // A destination may be more colored than its source, never less.
+  EXPECT_TRUE(areTypesEquivalent(colored(u8, a), u8));
+  EXPECT_FALSE(areTypesEquivalent(u8, colored(u8, a)));
+  EXPECT_TRUE(areTypesEquivalent(colored(u8, ab), colored(u8, a)));
+  EXPECT_FALSE(areTypesEquivalent(colored(u8, a), colored(u8, ab)));
+  EXPECT_TRUE(areTypesEquivalent(colored(u8, a), colored(u8, a)));
+
+  // Sibling colors reach neither way.
+  EXPECT_FALSE(areTypesEquivalent(colored(u8, a), colored(u8, c)));
+  EXPECT_FALSE(areTypesEquivalent(colored(u8, c), colored(u8, a)));
+
+  // Width and color are independent.
+  EXPECT_TRUE(areTypesEquivalent(colored(u8, a), u4));
+  EXPECT_FALSE(areTypesEquivalent(u8, colored(u4, a)));
+  EXPECT_FALSE(areTypesEquivalent(colored(u8, a), u4, false, false,
+                                  /*requireSameWidths=*/true));
+
+  // A reset and an analog leaf carry color like any other leaf.
+  auto reset = ResetType::get(&context);
+  auto bit = UIntType::get(&context, 1);
+  EXPECT_TRUE(areTypesEquivalent(colored(reset, a), bit));
+  EXPECT_FALSE(areTypesEquivalent(reset, colored(bit, a)));
+  EXPECT_FALSE(areTypesEquivalent(bit, colored(reset, a)));
+  auto analog = AnalogType::get(&context, 1);
+  EXPECT_FALSE(areTypesEquivalent(analog, colored(analog, a)));
+
+  // Const and color are separate rules on the same leaf.
+  auto constU8 = UIntType::get(&context, 8, /*isConst=*/true);
+  EXPECT_TRUE(areTypesEquivalent(colored(constU8, a), constU8));
+  EXPECT_FALSE(areTypesEquivalent(colored(constU8, a), colored(u8, a)));
+  EXPECT_FALSE(areTypesEquivalent(constU8, colored(constU8, a)));
+
+  // Aggregates are compared leaf by leaf.
+  auto bundle = [&](FIRRTLBaseType x, FIRRTLBaseType y, bool flipY) {
+    return BundleType::get(&context,
+                           {{StringAttr::get(&context, "x"), false, x},
+                            {StringAttr::get(&context, "y"), flipY, y}});
+  };
+  EXPECT_TRUE(areTypesEquivalent(bundle(colored(u8, a), u8, false),
+                                 bundle(u8, u8, false)));
+  EXPECT_FALSE(areTypesEquivalent(bundle(u8, u8, false),
+                                  bundle(u8, colored(u8, a), false)));
+  EXPECT_FALSE(areTypesEquivalent(FVectorType::get(u8, 2),
+                                  FVectorType::get(colored(u8, a), 2)));
+  EXPECT_TRUE(areTypesEquivalent(FVectorType::get(colored(u8, a), 2),
+                                 FVectorType::get(u8, 2)));
+
+  // A flipped field is written from destination to source.
+  EXPECT_TRUE(areTypesEquivalent(bundle(u8, u8, true),
+                                 bundle(u8, colored(u8, a), true)));
+  EXPECT_FALSE(areTypesEquivalent(bundle(u8, colored(u8, a), true),
+                                  bundle(u8, u8, true)));
+
+  // The color-blind entry point compares everything else.
+  EXPECT_TRUE(areTypesEquivalentIgnoringColors(u8, colored(u8, a)));
+  EXPECT_TRUE(areTypesEquivalentIgnoringColors(colored(u8, a), colored(u8, c)));
+  EXPECT_TRUE(areTypesEquivalentIgnoringColors(bundle(u8, colored(u8, a), true),
+                                               bundle(u8, u8, true)));
+  EXPECT_FALSE(areTypesEquivalentIgnoringColors(constU8, colored(u8, a)));
+  EXPECT_FALSE(areTypesEquivalentIgnoringColors(bundle(u8, u8, false),
+                                                bundle(u8, u8, true)));
+}
+
 //===----------------------------------------------------------------------===//
 // Type Walking Tests
 //===----------------------------------------------------------------------===//

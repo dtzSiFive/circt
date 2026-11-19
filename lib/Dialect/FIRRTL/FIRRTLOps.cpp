@@ -4267,7 +4267,8 @@ LogicalResult RegResetOp::verify() {
   FIRRTLBaseType regType = getResult().getType();
 
   // The type of the initialiser must be equivalent to the register type.
-  if (!areTypesEquivalent(regType, resetType))
+  // Its colors are checked below, against where the register is declared.
+  if (!areTypesEquivalentIgnoringColors(regType, resetType))
     return emitError("type mismatch between register ")
            << regType << " and reset value " << resetType;
 
@@ -4962,7 +4963,8 @@ LogicalResult ConnectOp::verify() {
       return emitError("analog types may not be connected");
 
     // Destination and source types must be equivalent.
-    if (!areTypesEquivalent(dstBaseType, srcBaseType))
+    // Colors are checked below, against where the two sides are declared.
+    if (!areTypesEquivalentIgnoringColors(dstBaseType, srcBaseType))
       return emitError("type mismatch between destination ")
              << dstBaseType << " and source " << srcBaseType;
 
