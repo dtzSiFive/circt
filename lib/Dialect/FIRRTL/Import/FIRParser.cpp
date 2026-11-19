@@ -2198,9 +2198,9 @@ private:
     // that lives on the InferTypeOpInterface entry point, which this parser
     // bypasses because it already knows the operand types.
     auto operands = ValueRange(ArrayRef<Value>(vals));
-    auto colored = impl::joinOperandColors(type, operands, {});
+    auto colored = T::joinOperandColors(type, operands, {});
     if (!colored) {
-      (void)impl::joinOperandColors(type, operands, translateLocation(loc));
+      (void)T::joinOperandColors(type, operands, translateLocation(loc));
       return failure();
     }
     type = colored;
@@ -2854,9 +2854,10 @@ ParseResult FIRStmtParser::parsePostFixDynamicSubscript(Value &result) {
 
   // A dynamic index the read depends on colors the read.
   auto operands = SmallVector<Value, 2>{result, index};
-  auto coloredType = impl::joinOperandColors(resultType, operands, {});
+  auto coloredType = SubaccessOp::joinOperandColors(resultType, operands, {});
   if (!coloredType) {
-    (void)impl::joinOperandColors(resultType, operands, translateLocation(loc));
+    (void)SubaccessOp::joinOperandColors(resultType, operands,
+                                         translateLocation(loc));
     return failure();
   }
   resultType = coloredType;

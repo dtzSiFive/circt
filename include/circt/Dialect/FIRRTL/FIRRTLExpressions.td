@@ -87,8 +87,8 @@ class FIRRTLExprOp<string mnemonic, list<Trait> traits = []> :
       auto type = inferReturnType(operands, attrs, properties, regions, loc);
       if (!type)
         return failure();
-      // Every expression carries the join of its operands' layer colors.
-      type = impl::joinOperandColors(type, operands, loc);
+      // Every expression carries its operands' colors along its data path.
+      type = joinOperandColors(type, operands, loc);
       if (!type)
         return failure();
       results.push_back(type);
@@ -123,6 +123,13 @@ class FIRRTLExprOp<string mnemonic, list<Trait> traits = []> :
       if (hasTrait<ColorFlowLeafwise>())
         return ColorFlow::Leafwise;
       return ColorFlow::All;
+    }
+
+    /// Join the operands' layer colors into `type`, the result type inferred
+    /// for them, along this op's color flow.
+    static FIRRTLType joinOperandColors(FIRRTLType type, ValueRange operands,
+                                        std::optional<Location> loc) {
+      return impl::joinOperandColors(type, operands, getColorFlow(), loc);
     }
   }];
 }

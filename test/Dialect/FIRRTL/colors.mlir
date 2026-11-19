@@ -126,6 +126,63 @@ firrtl.circuit "Test" {
     %ua = firrtl.subaccess %u[%ci] : !firrtl.vector<uint<8>, 4>, !firrtl.colored<uint<2>, @DV>
   }
 
+  // A selected element keeps exactly its own colors.
+  // No field of it is matched against a field of the bundle it came from, even
+  // where the two have as many fields, or fields of the same names.
+  // CHECK-LABEL: firrtl.module @SelectionShapes
+  firrtl.module @SelectionShapes(
+      in %i: !firrtl.bundle<inst: bundle<op: uint<5>, pc: uint<7>>, gid: colored<uint<32>, @DV>>,
+      in %r: !firrtl.bundle<a: bundle<b: uint<1>, a: uint<1>>, b: colored<uint<1>, @DV>>,
+      in %w: !firrtl.bundle<s: vector<bundle<p: uint<1>, q: colored<uint<1>, @DV>>, 2>, x: bundle<s: vector<bundle<p: uint<1>, q: uint<1>>, 2>, t: uint<1>>>,
+      out %o0: !firrtl.uint<7>, out %o1: !firrtl.uint<1>, out %o2: !firrtl.uint<1>) {
+    // CHECK: %[[INST:.+]] = firrtl.subfield %i[inst]
+    // CHECK: %[[PC:.+]] = firrtl.subfield %[[INST]][pc] : !firrtl.bundle<op: uint<5>, pc: uint<7>>
+    // CHECK: firrtl.connect %o0, %[[PC]] : !firrtl.uint<7>{{$}}
+    %inst = firrtl.subfield %i[inst] : !firrtl.bundle<inst: bundle<op: uint<5>, pc: uint<7>>, gid: colored<uint<32>, @DV>>
+    %pc = firrtl.subfield %inst[pc] : !firrtl.bundle<op: uint<5>, pc: uint<7>>
+    firrtl.connect %o0, %pc : !firrtl.uint<7>, !firrtl.uint<7>
+    // CHECK: %[[RA:.+]] = firrtl.subfield %r[a]
+    // CHECK: %[[RAA:.+]] = firrtl.subfield %[[RA]][a] : !firrtl.bundle<b: uint<1>, a: uint<1>>
+    // CHECK: firrtl.connect %o1, %[[RAA]] : !firrtl.uint<1>{{$}}
+    %ra = firrtl.subfield %r[a] : !firrtl.bundle<a: bundle<b: uint<1>, a: uint<1>>, b: colored<uint<1>, @DV>>
+    %raa = firrtl.subfield %ra[a] : !firrtl.bundle<b: uint<1>, a: uint<1>>
+    firrtl.connect %o1, %raa : !firrtl.uint<1>, !firrtl.uint<1>
+    // CHECK: %[[WX:.+]] = firrtl.subfield %w[x]
+    // CHECK: %[[WXS:.+]] = firrtl.subfield %[[WX]][s] : !firrtl.bundle<s: vector<bundle<p: uint<1>, q: uint<1>>, 2>, t: uint<1>>
+    // CHECK: %[[WXS0:.+]] = firrtl.subindex %[[WXS]][0] : !firrtl.vector<bundle<p: uint<1>, q: uint<1>>, 2>
+    // CHECK: %[[Q:.+]] = firrtl.subfield %[[WXS0]][q] : !firrtl.bundle<p: uint<1>, q: uint<1>>
+    // CHECK: firrtl.connect %o2, %[[Q]] : !firrtl.uint<1>{{$}}
+    %wx = firrtl.subfield %w[x] : !firrtl.bundle<s: vector<bundle<p: uint<1>, q: colored<uint<1>, @DV>>, 2>, x: bundle<s: vector<bundle<p: uint<1>, q: uint<1>>, 2>, t: uint<1>>>
+    %wxs = firrtl.subfield %wx[s] : !firrtl.bundle<s: vector<bundle<p: uint<1>, q: uint<1>>, 2>, t: uint<1>>
+    %wxs0 = firrtl.subindex %wxs[0] : !firrtl.vector<bundle<p: uint<1>, q: uint<1>>, 2>
+    %q = firrtl.subfield %wxs0[q] : !firrtl.bundle<p: uint<1>, q: uint<1>>
+    firrtl.connect %o2, %q : !firrtl.uint<1>, !firrtl.uint<1>
+  }
+
+  // An operand that has the result's shape reaches it leaf for leaf, matched
+  // by field name.
+  // An operand of any other shape reaches every leaf of the result.
+  // CHECK-LABEL: firrtl.module @LeafwiseAndWhole
+  firrtl.module @LeafwiseAndWhole(
+      in %sel: !firrtl.uint<1>,
+      in %csel: !firrtl.colored<uint<1>, @DV>,
+      in %a: !firrtl.bundle<x: colored<uint<1>, @DV>, y: uint<1>>,
+      in %b: !firrtl.bundle<x: uint<1>, y: colored<uint<1>, @DV::@Trace>>,
+      in %u: !firrtl.vector<uint<4>, 2>,
+      in %v: !firrtl.vector<colored<uint<4>, @DV>, 2>,
+      in %c: !firrtl.bundle<x: uint<1>, y: colored<uint<1>, @DV>>) {
+    // CHECK: firrtl.mux(%sel, %a, %b) : {{.*}} -> !firrtl.bundle<x: colored<uint<1>, @DV>, y: colored<uint<1>, @DV::@Trace>>
+    %m = firrtl.mux(%sel, %a, %b) : (!firrtl.uint<1>, !firrtl.bundle<x: colored<uint<1>, @DV>, y: uint<1>>, !firrtl.bundle<x: uint<1>, y: colored<uint<1>, @DV::@Trace>>) -> !firrtl.bundle<x: colored<uint<1>, @DV>, y: colored<uint<1>, @DV::@Trace>>
+    // CHECK: firrtl.mux(%csel, %a, %b) : {{.*}} -> !firrtl.bundle<x: colored<uint<1>, @DV>, y: colored<uint<1>, @DV::@Trace>>
+    %cm = firrtl.mux(%csel, %a, %b) : (!firrtl.colored<uint<1>, @DV>, !firrtl.bundle<x: colored<uint<1>, @DV>, y: uint<1>>, !firrtl.bundle<x: uint<1>, y: colored<uint<1>, @DV::@Trace>>) -> !firrtl.bundle<x: colored<uint<1>, @DV>, y: colored<uint<1>, @DV::@Trace>>
+    // CHECK: firrtl.multibit_mux %sel, %a, %a : !firrtl.uint<1>, !firrtl.bundle<x: colored<uint<1>, @DV>, y: uint<1>>
+    %mm = firrtl.multibit_mux %sel, %a, %a : !firrtl.uint<1>, !firrtl.bundle<x: colored<uint<1>, @DV>, y: uint<1>>
+    // CHECK: firrtl.elementwise_and %u, %v : {{.*}} -> !firrtl.vector<colored<uint<4>, @DV>, 2>
+    %and = firrtl.elementwise_and %u, %v : (!firrtl.vector<uint<4>, 2>, !firrtl.vector<colored<uint<4>, @DV>, 2>) -> !firrtl.vector<colored<uint<4>, @DV>, 2>
+    // CHECK: firrtl.int.sizeof %c : (!firrtl.bundle<x: uint<1>, y: colored<uint<1>, @DV>>) -> !firrtl.colored<uint<32>, @DV>
+    %size = firrtl.int.sizeof %c : (!firrtl.bundle<x: uint<1>, y: colored<uint<1>, @DV>>) -> !firrtl.colored<uint<32>, @DV>
+  }
+
   // A register may be more colored than its clock, reset and reset value, never
   // less: each of them may gain color into the register.
   // CHECK-LABEL: firrtl.module @Registers

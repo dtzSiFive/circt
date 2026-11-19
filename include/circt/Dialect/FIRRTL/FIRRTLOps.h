@@ -170,14 +170,14 @@ FIRRTLType inferComparisonResult(FIRRTLType lhs, FIRRTLType rhs,
                                  std::optional<Location> loc);
 FIRRTLType inferReductionResult(FIRRTLType arg, std::optional<Location> loc);
 
-/// Apply the join of the operand colors to an inferred result type.  A value
-/// exists only where every value it was computed from exists, so the color of
-/// an expression is the join of the colors of its operands.  Returns a null
-/// type, after emitting a diagnostic at `loc`, when two operand colors are
-/// incomparable: the layer hierarchy is a tree, so sibling colors have no
-/// join and combining them has no meaning.
+/// Join the layer colors of `operands` into `type`, the result type inferred
+/// for them, along `flow`.
+/// A result leaf exists only where every operand leaf reaching it exists, so
+/// it carries the join of their colors.
+/// Returns a null type, after emitting a diagnostic at `loc`, when two colors
+/// meeting in one leaf are siblings, which have no join.
 FIRRTLType joinOperandColors(FIRRTLType type, ValueRange operands,
-                             std::optional<Location> loc);
+                             ColorFlow flow, std::optional<Location> loc);
 } // namespace impl
 
 /// A binary operation where the operands have the same integer kind.

@@ -6503,110 +6503,149 @@ LogicalResult impl::verifySameOperandsIntTypeKind(Operation *op) {
                                    rhsWidth, isConstResult, op->getLoc()));
 }
 
-/// Join the leaf colors of `source` into the corresponding leaves of `type`.
-/// The shapes must agree; where they do not, `type` is left alone, because
-/// there is no correspondence to join along.  `incomparable` is set when two
-/// corresponding leaf colors are siblings.
+/// The two sibling colors that a join failed on.
+using SiblingColors = std::pair<SymbolRefAttr, SymbolRefAttr>;
+
+/// Join the leaf colors of `operand` into the matching leaves of `type`.
+/// The two must have one shape: bundle fields and enum variants match by name,
+/// and vectors by length.
+/// Returns a null type when they do not, or, setting `siblings`, when two
+/// matching leaves have sibling colors.
 // NOLINTBEGIN(misc-no-recursion)
-static FIRRTLType mergeLeafColors(FIRRTLType type, FIRRTLType source,
-                                  bool &incomparable) {
+static FIRRTLType joinLeafColors(FIRRTLType type, FIRRTLType operand,
+                                 std::optional<SiblingColors> &siblings) {
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(type)) {
+    auto joined = joinLeafColors(alias.getInnerType(), operand, siblings);
+    if (!joined)
+      return {};
+    return alias.getModifiedType(type_cast<FIRRTLBaseType>(joined));
+  }
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(operand))
+    return joinLeafColors(type, alias.getInnerType(), siblings);
+
   if (auto bundle = type_dyn_cast<BundleType>(type)) {
-    auto sourceBundle = type_dyn_cast<BundleType>(source);
-    if (!sourceBundle ||
-        sourceBundle.getNumElements() != bundle.getNumElements())
-      return type;
+    auto other = type_dyn_cast<BundleType>(operand);
+    if (!other || other.getNumElements() != bundle.getNumElements())
+      return {};
     SmallVector<BundleType::BundleElement, 4> elements;
     elements.reserve(bundle.getNumElements());
-    for (auto [element, sourceElement] : llvm::zip(bundle, sourceBundle)) {
-      auto merged =
-          mergeLeafColors(element.type, sourceElement.type, incomparable);
+    for (auto [element, otherElement] : llvm::zip_equal(bundle, other)) {
+      if (element.name != otherElement.name ||
+          element.isFlip != otherElement.isFlip)
+        return {};
+      auto joined = joinLeafColors(element.type, otherElement.type, siblings);
+      if (!joined)
+        return {};
       elements.push_back({element.name, element.isFlip,
-                          type_cast<BundleType::ElementType>(merged)});
+                          type_cast<BundleType::ElementType>(joined)});
     }
     return BundleType::get(type.getContext(), elements, bundle.isConst());
   }
 
   if (auto vector = type_dyn_cast<FVectorType>(type)) {
-    auto sourceVector = type_dyn_cast<FVectorType>(source);
-    if (!sourceVector ||
-        sourceVector.getNumElements() != vector.getNumElements())
-      return type;
-    auto merged = mergeLeafColors(vector.getElementType(),
-                                  sourceVector.getElementType(), incomparable);
-    return FVectorType::get(type_cast<FIRRTLBaseType>(merged),
+    auto other = type_dyn_cast<FVectorType>(operand);
+    if (!other || other.getNumElements() != vector.getNumElements())
+      return {};
+    auto joined = joinLeafColors(vector.getElementType(),
+                                 other.getElementType(), siblings);
+    if (!joined)
+      return {};
+    return FVectorType::get(type_cast<FIRRTLBaseType>(joined),
                             vector.getNumElements(), vector.isConst());
   }
 
   if (auto enumType = type_dyn_cast<FEnumType>(type)) {
-    auto sourceEnum = type_dyn_cast<FEnumType>(source);
-    if (!sourceEnum || sourceEnum.getNumElements() != enumType.getNumElements())
-      return type;
+    auto other = type_dyn_cast<FEnumType>(operand);
+    if (!other || other.getNumElements() != enumType.getNumElements())
+      return {};
     SmallVector<FEnumType::EnumElement, 4> elements;
     elements.reserve(enumType.getNumElements());
-    for (auto [element, sourceElement] : llvm::zip(enumType, sourceEnum)) {
-      auto merged =
-          mergeLeafColors(element.type, sourceElement.type, incomparable);
+    for (auto [element, otherElement] : llvm::zip_equal(enumType, other)) {
+      if (element.name != otherElement.name)
+        return {};
+      auto joined = joinLeafColors(element.type, otherElement.type, siblings);
+      if (!joined)
+        return {};
       elements.push_back(
-          {element.name, element.value, type_cast<FIRRTLBaseType>(merged)});
+          {element.name, element.value, type_cast<FIRRTLBaseType>(joined)});
     }
     return FEnumType::get(type.getContext(), elements, enumType.isConst());
   }
 
   auto base = type_dyn_cast<FIRRTLBaseType>(type);
-  if (!base || !base.isGround())
-    return type;
-  auto sourceColor = getColor(source);
-  if (!sourceColor)
-    return type;
-  auto joined = joinColors(base.getColor(), sourceColor);
+  auto otherBase = type_dyn_cast<FIRRTLBaseType>(operand);
+  if (!base || !otherBase || !base.isGround() || !otherBase.isGround())
+    return {};
+  auto joined = joinColors(base.getColor(), otherBase.getColor());
   if (!joined) {
-    incomparable = true;
-    return type;
+    siblings = {base.getColor(), otherBase.getColor()};
+    return {};
   }
   return base.getColorType(*joined);
 }
 // NOLINTEND(misc-no-recursion)
 
+/// Report that two colors meeting in one leaf have no join.
+static void emitSiblingColors(Location loc, SymbolRefAttr lhs,
+                              SymbolRefAttr rhs) {
+  mlir::emitError(loc)
+      << "cannot combine values colored " << lhs << " and " << rhs
+      << ": the layer hierarchy is a tree, so these colors have no join";
+}
+
 FIRRTLType impl::joinOperandColors(FIRRTLType type, ValueRange operands,
+                                   ColorFlow flow,
                                    std::optional<Location> loc) {
   auto result = type;
+  // The join of the colors of the operands reaching every leaf of the result.
   SymbolRefAttr color;
-  bool incomparable = false;
 
-  for (auto operand : operands) {
+  for (auto [index, operand] : llvm::enumerate(operands)) {
     auto operandType = type_dyn_cast<FIRRTLType>(operand.getType());
     if (!operandType || !operandType.containsColor())
       continue;
 
-    // A leaf operand contributes one color to the whole result.
-    auto base = type_dyn_cast<FIRRTLBaseType>(operandType);
-    if (base && base.isGround()) {
-      auto joined = joinColors(color, base.getColor());
-      if (!joined) {
-        if (loc)
-          mlir::emitError(*loc)
-              << "cannot combine values colored " << color << " and "
-              << base.getColor()
-              << ": the layer hierarchy is a tree, so these colors have no "
-                 "join";
-        return {};
-      }
-      color = *joined;
+    // The element selected out of the first operand is already the result's
+    // inferred type.
+    if (flow == ColorFlow::Element && index == 0)
       continue;
-    }
 
-    // An aggregate operand contributes leafwise, and only where its shape
-    // matches the result's.  Where it does not match, the op has already
-    // written the colors it means: a subfield result carries the color of the
-    // element it selected, and nothing of its siblings.
-    result = mergeLeafColors(result, operandType, incomparable);
-    if (incomparable) {
-      if (loc)
+    // An operand of the result's shape reaches each leaf from its own leaf.
+    if (flow == ColorFlow::Leafwise ||
+        (flow == ColorFlow::Choice && index != 0)) {
+      std::optional<SiblingColors> siblings;
+      auto joined = joinLeafColors(result, operandType, siblings);
+      if (joined) {
+        result = joined;
+        continue;
+      }
+      if (!loc)
+        return {};
+      if (siblings)
+        emitSiblingColors(*loc, siblings->first, siblings->second);
+      else
         mlir::emitError(*loc)
-            << "operand and result have leaves with sibling layer colors, "
-               "which have no join";
+            << "operand " << index << " of type " << operandType
+            << " does not have the shape of the result type " << result
+            << ", so its layer colors cannot reach the result leaf for leaf";
       return {};
     }
+
+    // Any other operand reaches every leaf of the result from all of its own.
+    auto ceil = getCeilColor(operandType);
+    if (!ceil) {
+      if (loc)
+        mlir::emitError(*loc) << "operand has leaves with sibling layer "
+                                 "colors, which have no join";
+      return {};
+    }
+    auto joined = joinColors(color, *ceil);
+    if (!joined) {
+      if (loc)
+        emitSiblingColors(*loc, color, *ceil);
+      return {};
+    }
+    color = *joined;
   }
 
   if (!color)
@@ -6621,11 +6660,16 @@ FIRRTLType impl::joinOperandColors(FIRRTLType type, ValueRange operands,
   }
 
   auto colored = withColor(result, color);
-  if (!colored && loc)
-    mlir::emitError(*loc) << "result color " << color
-                          << " is incomparable with the color of a leaf of the "
-                             "result type";
-  return colored;
+  if (colored || !loc)
+    return colored;
+  SymbolRefAttr sibling;
+  walkLeafColors(result, [&](SymbolRefAttr leaf) {
+    if (!sibling && !joinColors(color, leaf))
+      sibling = leaf;
+  });
+  assert(sibling && "a failed coloring must have a leaf of a sibling color");
+  emitSiblingColors(*loc, color, sibling);
+  return {};
 }
 
 FIRRTLType impl::inferAddSubResult(FIRRTLType lhs, FIRRTLType rhs,

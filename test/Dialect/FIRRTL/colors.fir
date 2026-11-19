@@ -87,6 +87,40 @@ circuit Test:
       invalidate y
       define s = probe(y)
 
+  ; A selected element keeps exactly its own colors, whatever the shape of the
+  ; bundle it came from.
+  ; A dynamic index reaches every leaf of what it selects.
+  ; CHECK-LABEL: firrtl.module private @Selection
+  ; CHECK-DAG: firrtl.subfield %{{.+}}[pc] : !firrtl.bundle<op: uint<5>, pc: uint<7>>
+  ; CHECK-DAG: firrtl.subfield %{{.+}}[a] : !firrtl.bundle<b: uint<1>, a: uint<1>>
+  ; CHECK-DAG: firrtl.subfield %{{.+}}[q] : !firrtl.bundle<p: uint<1>, q: uint<1>>
+  ; CHECK: firrtl.matchingconnect %o0, %{{.+}} : !firrtl.uint<7>
+  ; CHECK: firrtl.matchingconnect %o1, %{{.+}} : !firrtl.uint<1>
+  ; CHECK: firrtl.matchingconnect %o2, %{{.+}} : !firrtl.uint<1>
+  ; CHECK: firrtl.subaccess %v[%j]
+  ; CHECK: firrtl.subfield %{{.+}}[pc] : !firrtl.bundle<op: uint<5>, pc: uint<7>>
+  ; CHECK: firrtl.matchingconnect %o3, %{{.+}} : !firrtl.uint<7>
+  ; CHECK: firrtl.subaccess %v[%cj]
+  ; CHECK: firrtl.subfield %{{.+}}[pc] : !firrtl.bundle<op: colored<uint<5>, @DV>, pc: colored<uint<7>, @DV>>
+  ; CHECK: firrtl.matchingconnect %o4, %{{.+}} : !firrtl.colored<uint<7>, @DV>
+  module Selection:
+    input i : { inst : { op : UInt<5>, pc : UInt<7> }, gid : UInt<32> color DV }
+    input r : { a : { b : UInt<1>, a : UInt<1> }, b : UInt<1> color DV }
+    input w : { s : { p : UInt<1>, q : UInt<1> color DV }[2], x : { s : { p : UInt<1>, q : UInt<1> }[2], t : UInt<1> } }
+    input v : { inst : { op : UInt<5>, pc : UInt<7> }, gid : UInt<32> color DV }[2]
+    input j : UInt<1>
+    input cj : UInt<1> color DV
+    output o0 : UInt<7>
+    output o1 : UInt<1>
+    output o2 : UInt<1>
+    output o3 : UInt<7>
+    output o4 : UInt<7> color DV
+    connect o0, i.inst.pc
+    connect o1, r.a.a
+    connect o2, w.x.s[0].q
+    connect o3, v[j].inst.pc
+    connect o4, v[cj].inst.pc
+
   ; A source wider than a colored sink is truncated as what it is, and gains
   ; the color at the connect.
   ; CHECK-LABEL: firrtl.module private @Truncate

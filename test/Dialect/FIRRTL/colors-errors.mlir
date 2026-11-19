@@ -778,3 +778,36 @@ firrtl.circuit "Test" {
     %r = firrtl.reg %ck : !firrtl.colored<clock, @DV>, !firrtl.bundle<t: enum<x: bundle<>, y: bundle<>>, v: colored<uint<8>, @DV>>
   }
 }
+
+// -----
+
+// Matching leaves of a mux's operands may not have sibling colors.
+firrtl.circuit "Test" {
+  firrtl.layer @DV bind {
+    firrtl.layer @Trace bind {}
+    firrtl.layer @Perf bind {}
+  }
+  firrtl.module @Test(in %s: !firrtl.uint<1>,
+                      in %a: !firrtl.bundle<x: colored<uint<1>, @DV::@Trace>, y: uint<1>>,
+                      in %b: !firrtl.bundle<x: colored<uint<1>, @DV::@Perf>, y: uint<1>>) {
+    // expected-error @below {{cannot combine values colored @DV::@Trace and @DV::@Perf: the layer hierarchy is a tree, so these colors have no join}}
+    // expected-error @below {{failed to infer returned types}}
+    %m = firrtl.mux(%s, %a, %b) : (!firrtl.uint<1>, !firrtl.bundle<x: colored<uint<1>, @DV::@Trace>, y: uint<1>>, !firrtl.bundle<x: colored<uint<1>, @DV::@Perf>, y: uint<1>>) -> !firrtl.bundle<x: colored<uint<1>, @DV::@Trace>, y: uint<1>>
+  }
+}
+
+// -----
+
+// An operand that reaches every leaf of the result reaches it from all of its
+// own leaves, which therefore need a join.
+firrtl.circuit "Test" {
+  firrtl.layer @DV bind {
+    firrtl.layer @Trace bind {}
+    firrtl.layer @Perf bind {}
+  }
+  firrtl.module @Test(in %a: !firrtl.bundle<x: colored<uint<1>, @DV::@Trace>, y: colored<uint<1>, @DV::@Perf>>) {
+    // expected-error @below {{operand has leaves with sibling layer colors, which have no join}}
+    // expected-error @below {{failed to infer returned types}}
+    %s = firrtl.int.sizeof %a : (!firrtl.bundle<x: colored<uint<1>, @DV::@Trace>, y: colored<uint<1>, @DV::@Perf>>) -> !firrtl.uint<32>
+  }
+}
