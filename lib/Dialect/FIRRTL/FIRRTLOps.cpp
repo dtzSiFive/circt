@@ -4600,6 +4600,8 @@ void ObjectCreateOp::getAsmResultNames(OpAsmSetValueNameFn setNameFn) {
 // Statements
 //===----------------------------------------------------------------------===//
 
+static LogicalResult verifyAttachColors(AttachOp attach);
+
 LogicalResult AttachOp::verify() {
   // All known widths must match.
   std::optional<int32_t> commonWidth;
@@ -4614,7 +4616,7 @@ LogicalResult AttachOp::verify() {
     if (commonWidth != thisWidth)
       return emitOpError("is inavlid as not all known operand widths match");
   }
-  return success();
+  return verifyAttachColors(*this);
 }
 
 /// Check if the source and sink are of appropriate flow.
@@ -4947,6 +4949,114 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
           return success();
         return emitLoss(*source, dType.getColor(), path);
       });
+}
+
+/// Print where hardware existing under `color` is, for a diagnostic.
+static InFlightDiagnostic &printExistence(InFlightDiagnostic &diag,
+                                          SymbolRefAttr color) {
+  if (color)
+    return diag << "only when layer " << color << " is enabled";
+  return diag << "in every build";
+}
+
+/// Check the layer colors of an attach.  An attach joins its operands into one
+/// net, and a net carries data both ways, so every operand is written by every
+/// other one.  The gain-only law applied in both directions is equality: the
+/// operands must exist in exactly the same builds.  An operand exists where
+/// the color of its declared type and the layerblocks around its declaration
+/// say.  The attach itself happens only where the layerblocks and colored
+/// conditions between it and an operand's declaration exist, and a net joined
+/// in only some of the builds its operands exist in would differ between them,
+/// so the attach may be no deeper than its operands.
+///
+/// An attach of uncolored operands under no colored condition is not checked
+/// here.  Whether a layerblock may attach hardware declared outside it is a
+/// question about layers, not colors (#7649).
+static LogicalResult verifyAttachColors(AttachOp attach) {
+  if (attach.getNumOperands() == 0)
+    return success();
+  auto context = getContextColor(attach);
+  bool colored = context != joinLayers(getColoredExistenceAt(attach));
+
+  // Where each operand exists, and the block it is declared in.
+  SmallVector<std::pair<SymbolRefAttr, Block *>> operands;
+  FieldRefCache refs;
+  for (auto [index, operand] : llvm::enumerate(attach.getOperands())) {
+    SmallVector<std::pair<SubaccessOp, unsigned>, 2> accesses;
+    auto ref = getDeclarationRef(operand, refs, &accesses);
+    auto root = ref.getValue();
+    auto *decl = root.getDefiningOp();
+    auto region = decl ? getColoredExistenceAt(decl) : LayerSet();
+
+    // The declared type of the attached leaf: the declaration's type followed
+    // down through the fields and elements selected.
+    Type declared =
+        hw::FieldIdImpl::getSubTypeByFieldID(root.getType(), ref.getFieldID())
+            .first;
+    for (auto [subaccess, fieldID] : llvm::reverse(accesses)) {
+      declared = type_cast<FVectorType>(declared).getElementType();
+      declared = hw::FieldIdImpl::getSubTypeByFieldID(declared, fieldID).first;
+    }
+    auto color = getColor(declared);
+    colored |= static_cast<bool>(color);
+
+    // Which element is attached depends on the index, so the index may not be
+    // more colored than the element.
+    for (auto [subaccess, fieldID] : accesses) {
+      auto index = getColor(subaccess.getIndex().getType());
+      colored |= static_cast<bool>(index);
+      if (isColorAtMostExistence(index, color, region))
+        continue;
+      auto diag = attach.emitOpError()
+                  << "attaches an element selected by an index colored "
+                  << index << ", but the vector's elements are ";
+      return printColor(diag, color);
+    }
+
+    if (color)
+      region.insert(color);
+    auto existence = joinLayers(region);
+    if (!existence)
+      return attach.emitOpError()
+             << "attaches operand " << index << ", which is colored " << color
+             << " but declared in a layerblock of a sibling layer, so it "
+                "exists in no build";
+    operands.push_back({*existence, root.getParentBlock()});
+  }
+  if (!colored)
+    return success();
+
+  if (!context)
+    return attach.emitOpError()
+           << "is under 'when' conditions and layerblocks whose layer colors "
+              "are incomparable, so the attach exists in no build";
+
+  auto existence = operands.front().first;
+  for (auto [index, operand] : llvm::enumerate(operands)) {
+    if (operand.first == existence)
+      continue;
+    auto diag = attach.emitOpError()
+                << "attaches operands that do not exist in the same builds: "
+                   "operand 0 exists ";
+    printExistence(diag, existence);
+    diag << ", but operand " << index << " exists ";
+    return printExistence(diag, operand.first);
+  }
+
+  // The conditions around the attach were found comparable above, so the ones
+  // between it and a declaration are too.
+  for (auto [index, operand] : llvm::enumerate(operands)) {
+    auto between = *getContextColor(attach, operand.second);
+    if (isColorAtMost(between, existence))
+      continue;
+    auto diag = attach.emitOpError()
+                << "is deeper than what it attaches: it happens only when "
+                   "layer "
+                << between << " is enabled, but operand " << index
+                << " exists ";
+    return printExistence(diag, existence);
+  }
+  return success();
 }
 
 LogicalResult ConnectOp::verify() {
@@ -8403,6 +8513,12 @@ LogicalResult LayerBlockOp::verify() {
             auto decl = getDeclaration(operand);
             if (isAncestorOfValueOwner(getOperation(), decl.getValue()))
               continue;
+
+            // A layerblock is a condition colored with its layer, so it may
+            // attach hardware colored at least that, wherever it is declared.
+            if (auto type = type_dyn_cast<FIRRTLBaseType>(operand.getType()))
+              if (isColorAtMost(layerName, getFloorColor(type)))
+                continue;
 
             auto diag = attach.emitOpError() << "attaches to ";
             auto [name, rootKnown] = getFieldName(decl);
