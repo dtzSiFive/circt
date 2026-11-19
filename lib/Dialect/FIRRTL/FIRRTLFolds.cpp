@@ -631,9 +631,6 @@ void OrPrimOp::getCanonicalizationPatterns(RewritePatternSet &results,
 
 OpFoldResult XorPrimOp::fold(FoldAdaptor adaptor) {
   /// xor(x, 0) -> x
-  //
-  // Type equivalence here is anonymous, and anonymous equivalence is
-  // color-blind, so the color has to be asked about separately.
   if (auto rhsCst = getConstant(adaptor.getRhs()))
     if (rhsCst->isZero() &&
         firrtl::areAnonymousTypesEquivalent(getLhs().getType(), getType()) &&

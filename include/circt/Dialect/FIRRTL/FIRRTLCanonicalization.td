@@ -46,9 +46,7 @@ def NullAttr : Constraint<CPred<"!$0">>;
 def EqualTypes : Constraint<CPred<"areAnonymousTypesEquivalent($0.getType(), $1.getType())">>;
 
 // Rewriting $0 out of an expression keeps its layer color only when $1 already
-// carries that color.  Type equivalence above is anonymous, and anonymous
-// equivalence is color-blind, so a pattern that drops an operand has to ask
-// separately: a value may gain colors, never lose them.
+// carries that color: a value may gain colors, never lose them.
 def ColorAtMost : Constraint<CPred<
   "isColorAtMost(getColor($0.getType()), getColor($1.getType()))">>;
 
