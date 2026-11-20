@@ -34,9 +34,11 @@ FIRRTL version 7.0.0
 circuit Top:
   layer DV, bind:
   public module Top:
+    ; expected-note @below {{source "src.inst.pc" is declared here}}
     input src : { inst : { op : UInt<5>, pc : UInt<7> color DV }, gid : UInt<32> color DV }
+    ; expected-note @below {{destination "dst.inst.pc" is declared here}}
     output dst : { inst : { op : UInt<5>, pc : UInt<7> }, gid : UInt<32> color DV }
-    ; expected-error @below {{connection loses layer color: source is colored @DV but the destination is uncolored}}
+    ; expected-error @below {{connection loses layer color: source "src.inst.pc" is colored @DV but destination "dst.inst.pc" is uncolored}}
     connect dst, src
 
 ; // -----
@@ -46,11 +48,61 @@ FIRRTL version 7.0.0
 circuit Top:
   layer DV, bind:
   public module Top:
+    ; expected-note @below {{source "v[cj].inst.pc" is declared here}}
     input v : { inst : { op : UInt<5>, pc : UInt<7> }, gid : UInt<32> color DV }[2]
     input cj : UInt<1> color DV
+    ; expected-note @below {{destination "o" is declared here}}
     output o : UInt<7>
-    ; expected-error @below {{connection loses layer color: source is colored @DV but the destination is uncolored}}
+    ; expected-error @below {{connection loses layer color: source "v[cj].inst.pc" is colored @DV but destination "o" is uncolored}}
     connect o, v[cj].inst.pc
+
+; // -----
+
+; A connect that loses a color names the hardware on both sides as written.
+FIRRTL version 7.0.0
+circuit Top:
+  layer D, bind:
+  public module Top:
+    ; expected-note @below {{source "enq.debug_inst" is declared here}}
+    input enq : { inst : UInt<32>, debug_inst : UInt<32> color D }
+    ; expected-note @below {{destination "wdata" is declared here}}
+    wire wdata : UInt<32>
+    ; expected-error @below {{connection loses layer color: source "enq.debug_inst" is colored @D but destination "wdata" is uncolored}}
+    connect wdata, enq.debug_inst
+
+; // -----
+
+; A source computed by an expression has no name of its own, so a note names
+; the colored hardware it reads.
+FIRRTL version 7.0.0
+circuit Top:
+  layer D, bind:
+  public module Top:
+    ; expected-note @below {{the source reads "debug_inst", which is colored @D}}
+    input debug_inst : UInt<32> color D
+    input is_rvc : UInt<1>
+    ; expected-note @below {{destination "insn" is declared here}}
+    output insn : UInt<32>
+    ; expected-error @below {{connection loses layer color: the source is colored @D but destination "insn" is uncolored}}
+    connect insn, mux(is_rvc, cat(UInt<16>(0), bits(debug_inst, 15, 0)), debug_inst)
+
+; // -----
+
+; A temporary that a front end names is looked through to what it reads.
+FIRRTL version 7.0.0
+circuit Top:
+  layer D, bind:
+  public module Top:
+    input clock : Clock
+    ; expected-note @below {{destination "tag" is declared here}}
+    output tag : UInt<6>
+    ; expected-note @below {{the source reads "r.debug_inst", which is colored @D}}
+    reg r : { inst : UInt<32>, debug_inst : UInt<32> color D }, clock
+    invalidate r
+    ; expected-note @below {{source "_tag_T" is declared here}}
+    node _tag_T = bits(r.debug_inst, 5, 0)
+    ; expected-error @below {{connection loses layer color: source "_tag_T" is colored @D but destination "tag" is uncolored}}
+    connect tag, _tag_T
 
 ; // -----
 

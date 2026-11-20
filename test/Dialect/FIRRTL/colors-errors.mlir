@@ -34,9 +34,11 @@ firrtl.circuit "Test" {
 // Gain-only: a colored source may not drive an uncolored destination.
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
+  // expected-note @below {{destination "out" is declared here}}
   firrtl.module @Test(out %out: !firrtl.uint<8>) {
+    // expected-note @below {{source "w" is declared here}}
     %w = firrtl.wire : !firrtl.colored<uint<8>, @DV>
-    // expected-error @below {{connection loses layer color: source is colored @DV but the destination is uncolored}}
+    // expected-error @below {{connection loses layer color: source "w" is colored @DV but destination "out" is uncolored}}
     firrtl.connect %out, %w : !firrtl.uint<8>, !firrtl.colored<uint<8>, @DV>
   }
 }
@@ -49,9 +51,11 @@ firrtl.circuit "Test" {
     firrtl.layer @Trace bind {}
   }
   firrtl.module @Test() {
+    // expected-note @below {{destination "a" is declared here}}
     %a = firrtl.wire : !firrtl.colored<uint<8>, @DV>
+    // expected-note @below {{source "b" is declared here}}
     %b = firrtl.wire : !firrtl.colored<uint<8>, @DV::@Trace>
-    // expected-error @below {{connection loses layer color: source is colored @DV::@Trace but the destination is colored @DV}}
+    // expected-error @below {{connection loses layer color: source "b" is colored @DV::@Trace but destination "a" is colored @DV}}
     firrtl.connect %a, %b : !firrtl.colored<uint<8>, @DV>, !firrtl.colored<uint<8>, @DV::@Trace>
   }
 }
@@ -65,9 +69,11 @@ firrtl.circuit "Test" {
     firrtl.layer @Perf bind {}
   }
   firrtl.module @Test() {
+    // expected-note @below {{destination "a" is declared here}}
     %a = firrtl.wire : !firrtl.colored<uint<8>, @DV::@Trace>
+    // expected-note @below {{source "b" is declared here}}
     %b = firrtl.wire : !firrtl.colored<uint<8>, @DV::@Perf>
-    // expected-error @below {{connection loses layer color: source is colored @DV::@Perf but the destination is colored @DV::@Trace}}
+    // expected-error @below {{connection loses layer color: source "b" is colored @DV::@Perf but destination "a" is colored @DV::@Trace}}
     firrtl.connect %a, %b : !firrtl.colored<uint<8>, @DV::@Trace>, !firrtl.colored<uint<8>, @DV::@Perf>
   }
 }
@@ -79,9 +85,11 @@ firrtl.circuit "Test" {
 firrtl.circuit "Test" {
   firrtl.layer @Debug bind {}
   firrtl.module @Test() {
+    // expected-note @below {{source "a.globalId" is declared here}}
     %a = firrtl.wire : !firrtl.bundle<opcode: uint<7>, globalId: colored<uint<128>, @Debug>>
+    // expected-note @below {{destination "b.globalId" is declared here}}
     %b = firrtl.wire : !firrtl.bundle<opcode: uint<7>, globalId: uint<128>>
-    // expected-error @below {{connection loses layer color: field 'globalId' of the source is colored @Debug but the destination is uncolored}}
+    // expected-error @below {{connection loses layer color: source "a.globalId" is colored @Debug but destination "b.globalId" is uncolored}}
     firrtl.connect %b, %a : !firrtl.bundle<opcode: uint<7>, globalId: uint<128>>, !firrtl.bundle<opcode: uint<7>, globalId: colored<uint<128>, @Debug>>
   }
 }
@@ -92,9 +100,11 @@ firrtl.circuit "Test" {
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
   firrtl.module @Test() {
+    // expected-note @below {{source "a.v" is declared here}}
     %a = firrtl.wire : !firrtl.bundle<v flip: colored<uint<8>, @DV>>
+    // expected-note @below {{destination "b.v" is declared here}}
     %b = firrtl.wire : !firrtl.bundle<v flip: uint<8>>
-    // expected-error @below {{connection loses layer color: field 'v' of the source is colored @DV but the destination is uncolored}}
+    // expected-error @below {{connection loses layer color: source "a.v" is colored @DV but destination "b.v" is uncolored}}
     firrtl.connect %a, %b : !firrtl.bundle<v flip: colored<uint<8>, @DV>>, !firrtl.bundle<v flip: uint<8>>
   }
 }
@@ -125,10 +135,12 @@ firrtl.circuit "Test" {
 // so the condition's color is part of what the connect drives.
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
+  // expected-note @below {{destination "out" is declared here}}
   firrtl.module @Test(in %x: !firrtl.uint<8>, out %out: !firrtl.uint<8>) {
     %en = firrtl.wire : !firrtl.colored<uint<1>, @DV>
+    // expected-note @below {{the 'when' is here}}
     firrtl.when %en : !firrtl.colored<uint<1>, @DV> {
-      // expected-error @below {{connection loses layer color: source is colored @DV but the destination is uncolored}}
+      // expected-error @below {{connection loses layer color: the connect is under the 'when' condition "en" colored @DV but destination "out" is uncolored}}
       firrtl.connect %out, %x : !firrtl.uint<8>, !firrtl.uint<8>
     }
   }
@@ -172,8 +184,9 @@ firrtl.circuit "Test" {
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
   firrtl.module @Test(in %clk: !firrtl.clock, in %rst: !firrtl.uint<1>, in %d: !firrtl.uint<8>, out %out: !firrtl.uint<8>) {
+    // expected-note @below {{reset value "rv" is declared here}}
     %rv = firrtl.wire : !firrtl.colored<uint<8>, @DV>
-    // expected-error @below {{reset value loses layer color: the reset value is colored @DV but the register is uncolored}}
+    // expected-error @below {{reset value loses layer color: reset value "rv" is colored @DV but register "r" is uncolored}}
     %r = firrtl.regreset %clk, %rst, %rv : !firrtl.clock, !firrtl.uint<1>, !firrtl.colored<uint<8>, @DV>, !firrtl.uint<8>
     firrtl.connect %r, %d : !firrtl.uint<8>, !firrtl.uint<8>
     firrtl.connect %out, %r : !firrtl.uint<8>, !firrtl.uint<8>
@@ -244,8 +257,9 @@ firrtl.circuit "Test" {
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
   firrtl.module @Test(in %clk: !firrtl.clock, in %rst: !firrtl.uint<1>) {
+    // expected-note @below {{reset value "rv.a" is declared here}}
     %rv = firrtl.wire : !firrtl.colored<bundle<a: uint<8>, b: uint<8>>, @DV>
-    // expected-error @below {{reset value loses layer color: field 'a' of the reset value is colored @DV but the register is uncolored}}
+    // expected-error @below {{reset value loses layer color: reset value "rv.a" is colored @DV but register "r.a" is uncolored}}
     %r = firrtl.regreset %clk, %rst, %rv : !firrtl.clock, !firrtl.uint<1>, !firrtl.bundle<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>>, !firrtl.bundle<a: uint<8>, b: colored<uint<8>, @DV>>
   }
 }
@@ -284,10 +298,12 @@ firrtl.circuit "Test" {
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
   firrtl.module @Test() {
+    // expected-note @below {{source "addr" is declared here}}
     %addr = firrtl.wire : !firrtl.colored<uint<2>, @DV>
+    // expected-note @below {{destination "m.r.addr" is declared here}}
     %m_r = firrtl.mem Undefined {depth = 4 : i64, name = "m", portNames = ["r"], readLatency = 0 : i32, writeLatency = 1 : i32} : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
     %m_r_addr = firrtl.subfield %m_r[addr] : !firrtl.bundle<addr: uint<2>, en: uint<1>, clk: clock, data flip: uint<8>>
-    // expected-error @below {{connection loses layer color: source is colored @DV but the destination is uncolored}}
+    // expected-error @below {{connection loses layer color: source "addr" is colored @DV but destination "m.r.addr" is uncolored}}
     firrtl.connect %m_r_addr, %addr : !firrtl.uint<2>, !firrtl.colored<uint<2>, @DV>
   }
 }
@@ -475,9 +491,11 @@ firrtl.circuit "Test" {
 // An alias does not hide the color of the leaf it names from a connect.
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
+  // expected-note @below {{destination "out" is declared here}}
   firrtl.module @Test(out %out: !firrtl.uint<8>) {
+    // expected-note @below {{source "w" is declared here}}
     %w = firrtl.wire : !firrtl.alias<Foo, colored<uint<8>, @DV>>
-    // expected-error @below {{connection loses layer color: source is colored @DV but the destination is uncolored}}
+    // expected-error @below {{connection loses layer color: source "w" is colored @DV but destination "out" is uncolored}}
     firrtl.connect %out, %w : !firrtl.uint<8>, !firrtl.alias<Foo, colored<uint<8>, @DV>>
   }
 }
@@ -486,9 +504,11 @@ firrtl.circuit "Test" {
 
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
+  // expected-note @below {{destination "agg.a" is declared here}}
   firrtl.module @Test(out %agg: !firrtl.bundle<a: uint<8>>) {
+    // expected-note @below {{source "b.a" is declared here}}
     %b = firrtl.wire : !firrtl.alias<Bar, bundle<a: colored<uint<8>, @DV>>>
-    // expected-error @below {{connection loses layer color: field 'a' of the source is colored @DV but the destination is uncolored}}
+    // expected-error @below {{connection loses layer color: source "b.a" is colored @DV but destination "agg.a" is uncolored}}
     firrtl.connect %agg, %b : !firrtl.bundle<a: uint<8>>, !firrtl.alias<Bar, bundle<a: colored<uint<8>, @DV>>>
   }
 }
@@ -501,10 +521,12 @@ firrtl.circuit "Test" {
     firrtl.layer @Trace bind {}
   }
   firrtl.module @Test() {
+    // expected-note @below {{source "t" is declared here}}
     %t = firrtl.wire : !firrtl.colored<uint<8>, @DV::@Trace>
     firrtl.layerblock @DV {
+      // expected-note @below {{destination "w" is declared here}}
       %w = firrtl.wire : !firrtl.uint<8>
-      // expected-error @below {{connection loses layer color: source is colored @DV::@Trace but the destination is uncolored}}
+      // expected-error @below {{connection loses layer color: source "t" is colored @DV::@Trace but destination "w" is uncolored}}
       firrtl.connect %w, %t : !firrtl.uint<8>, !firrtl.colored<uint<8>, @DV::@Trace>
     }
   }
@@ -562,13 +584,15 @@ firrtl.circuit "Test" {
 // The tag of an enum selected by colored data is colored.
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
+  // expected-note @below {{destination "o" is declared here}}
   firrtl.module @Test(in %x: !firrtl.uint<8>, out %o: !firrtl.uint<1>) {
+    // expected-note @below {{the source reads "sel", which is colored @DV}}
     %sel = firrtl.wire : !firrtl.colored<uint<1>, @DV>
     %ea = firrtl.enumcreate a(%x) : (!firrtl.uint<8>) -> !firrtl.enum<a: uint<8>, b: uint<8>>
     %eb = firrtl.enumcreate b(%x) : (!firrtl.uint<8>) -> !firrtl.enum<a: uint<8>, b: uint<8>>
     %m = firrtl.mux(%sel, %ea, %eb) : (!firrtl.colored<uint<1>, @DV>, !firrtl.enum<a: uint<8>, b: uint<8>>, !firrtl.enum<a: uint<8>, b: uint<8>>) -> !firrtl.enum<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>>
     %t = firrtl.istag %m a : !firrtl.enum<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>>
-    // expected-error @below {{connection loses layer color: source is colored @DV but the destination is uncolored}}
+    // expected-error @below {{connection loses layer color: the source is colored @DV but destination "o" is uncolored}}
     firrtl.connect %o, %t : !firrtl.uint<1>, !firrtl.colored<uint<1>, @DV>
   }
 }
@@ -579,9 +603,11 @@ firrtl.circuit "Test" {
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
   firrtl.module @Test() {
+    // expected-note @below {{source "m.a" is declared here}}
     %m = firrtl.wire : !firrtl.enum<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>>
+    // expected-note @below {{destination "e.a" is declared here}}
     %e = firrtl.wire : !firrtl.enum<a: uint<8>, b: uint<8>>
-    // expected-error @below {{connection loses layer color: field 'a' of the source is colored @DV but the destination is uncolored}}
+    // expected-error @below {{connection loses layer color: source "m.a" is colored @DV but destination "e.a" is uncolored}}
     firrtl.connect %e, %m : !firrtl.enum<a: uint<8>, b: uint<8>>, !firrtl.enum<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>>
   }
 }
@@ -591,12 +617,14 @@ firrtl.circuit "Test" {
 // A match on a colored enum is a colored condition.
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
+  // expected-note @below {{destination "o" is declared here}}
   firrtl.module @Test(out %o: !firrtl.uint<1>) {
     %e = firrtl.wire : !firrtl.enum<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>>
+    // expected-note @below {{the 'match' is here}}
     firrtl.match %e : !firrtl.enum<a: colored<uint<8>, @DV>, b: colored<uint<8>, @DV>> {
       case a(%v) {
         %c = firrtl.constant 1 : !firrtl.uint<1>
-        // expected-error @below {{connection loses layer color: source is colored @DV but the destination is uncolored}}
+        // expected-error @below {{connection loses layer color: the connect is under the 'match' subject "e" colored @DV but destination "o" is uncolored}}
         firrtl.connect %o, %c : !firrtl.uint<1>, !firrtl.uint<1>
       }
       case b(%w) {
@@ -690,9 +718,11 @@ firrtl.circuit "Test" {
     %sel = firrtl.wire : !firrtl.colored<uint<1>, @DV>
     %u = firrtl.wire : !firrtl.bundle<>
     %eb = firrtl.enumcreate b(%u) : (!firrtl.bundle<>) -> !firrtl.enum<a: bundle<>, b: bundle<>>
+    // expected-note @below {{destination "w" is declared here}}
     %w = firrtl.wire : !firrtl.enum<a: bundle<>, b: bundle<>>
+    // expected-note @below {{the 'when' is here}}
     firrtl.when %sel : !firrtl.colored<uint<1>, @DV> {
-      // expected-error @below {{connection loses layer color: source is colored @DV but the destination is uncolored}}
+      // expected-error @below {{connection loses layer color: the connect is under the 'when' condition "sel" colored @DV but destination "w" is uncolored}}
       firrtl.connect %w, %eb : !firrtl.enum<a: bundle<>, b: bundle<>>, !firrtl.enum<a: bundle<>, b: bundle<>>
     }
   }
@@ -756,12 +786,14 @@ firrtl.circuit "Test" {
 // connect, even when the source was declared under that condition.
 firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
+  // expected-note @below {{destination "out" is declared here}}
   firrtl.module @Test(in %x: !firrtl.uint<8>, out %out: !firrtl.uint<8>) {
     %c = firrtl.wire : !firrtl.colored<uint<1>, @DV>
+    // expected-note @below {{the 'when' is here}}
     firrtl.when %c : !firrtl.colored<uint<1>, @DV> {
       %t = firrtl.wire : !firrtl.uint<8>
       firrtl.connect %t, %x : !firrtl.uint<8>, !firrtl.uint<8>
-      // expected-error @below {{connection loses layer color: source is colored @DV but the destination is uncolored}}
+      // expected-error @below {{connection loses layer color: the connect is under the 'when' condition "c" colored @DV but destination "out" is uncolored}}
       firrtl.connect %out, %t : !firrtl.uint<8>, !firrtl.uint<8>
     }
   }
@@ -863,6 +895,21 @@ firrtl.circuit "Test" {
       // expected-error @below {{cannot combine source "s" colored @Debug with the 'when' condition "c" colored @DV: the layer hierarchy is a tree, so these colors have no join}}
       firrtl.connect %w, %s : !firrtl.colored<uint<8>, @Debug>, !firrtl.colored<uint<8>, @Debug>
     }
+  }
+}
+
+// -----
+
+// The elements of a vector share one type, and a diagnostic names the first.
+firrtl.circuit "Test" {
+  firrtl.layer @DV bind {}
+  firrtl.module @Test() {
+    // expected-note @below {{source "a[0].x" is declared here}}
+    %a = firrtl.wire : !firrtl.vector<bundle<x: colored<uint<1>, @DV>>, 2>
+    // expected-note @below {{destination "b[0].x" is declared here}}
+    %b = firrtl.wire : !firrtl.vector<bundle<x: uint<1>>, 2>
+    // expected-error @below {{connection loses layer color: source "a[0].x" is colored @DV but destination "b[0].x" is uncolored}}
+    firrtl.connect %b, %a : !firrtl.vector<bundle<x: uint<1>>, 2>, !firrtl.vector<bundle<x: colored<uint<1>, @DV>>, 2>
   }
 }
 

@@ -857,6 +857,104 @@ static InFlightDiagnostic &emitReadSiblings(InFlightDiagnostic &diag,
                            sources[siblings->second]);
 }
 
+/// Whether `value` is a node that a front end made to name a temporary: one
+/// whose name may be dropped, or starts with an underscore, which is how front
+/// ends spell the names of temporaries before DropName demotes them.
+static bool isTemporaryNode(Value value) {
+  auto node = value.getDefiningOp<NodeOp>();
+  return node && (node.hasDroppableName() || node.getName().starts_with("_"));
+}
+
+/// Find named hardware that the ground value `value` is computed from and
+/// whose color does not satisfy `fits`, to say where that color comes from.
+/// The search follows the operands of an expression that reach every leaf of
+/// its result, and when the result is ground, the operands that reach it leaf
+/// for leaf too, but never the operand an element is selected from.  It also
+/// follows the nodes a front end names its temporaries with, and settles for
+/// the first of those when it finds nothing else.  Returns null when there is
+/// none.
+static Value findColoredRead(Value value,
+                             llvm::function_ref<bool(SymbolRefAttr)> fits) {
+  SmallVector<Value> worklist;
+  DenseSet<Value> seen;
+  Value temporary;
+  auto expand = [&](Value from) {
+    auto *op = from.getDefiningOp();
+    if (!op)
+      return;
+    if (auto node = dyn_cast<NodeOp>(op)) {
+      if (isTemporaryNode(from))
+        worklist.push_back(node.getInput());
+      return;
+    }
+    if (!isExpression(op) || op->getNumResults() != 1)
+      return;
+    auto type = type_dyn_cast<FIRRTLBaseType>(from.getType());
+    bool ground = type && type.isGround();
+    SmallVector<Value> reaching;
+    for (auto [index, operand] : llvm::enumerate(op->getOperands())) {
+      bool element = op->hasTrait<ColorFlowElement>() && index == 0;
+      bool leafwise = op->hasTrait<ColorFlowLeafwise>() ||
+                      (op->hasTrait<ColorFlowChoice>() && index != 0);
+      if (!element && (ground || !leafwise))
+        reaching.push_back(operand);
+    }
+    worklist.append(reaching.rbegin(), reaching.rend());
+  };
+  expand(value);
+  while (!worklist.empty()) {
+    auto current = worklist.pop_back_val();
+    if (!seen.insert(current).second)
+      continue;
+    auto type = type_dyn_cast<FIRRTLType>(current.getType());
+    if (!type || !type.containsColor())
+      continue;
+    auto ceil = getCeilColor(type);
+    if (!ceil || fits(*ceil))
+      continue;
+    if (isTemporaryNode(current)) {
+      if (!temporary)
+        temporary = current;
+      expand(current);
+      continue;
+    }
+    if (getHardwareName(current))
+      return current;
+    expand(current);
+  }
+  return temporary;
+}
+
+/// Whether `value` is a ground value that is not named, or is named only as a
+/// temporary, so that the color it carries is better explained by what it is
+/// computed from.
+static bool isComputedValue(Value value) {
+  auto type = type_dyn_cast<FIRRTLBaseType>(value.getType());
+  if (!type || !type.isGround())
+    return false;
+  return isTemporaryNode(value) || !getHardwareName(value);
+}
+
+/// Add a note saying which named hardware `value`, referred to as `noun`,
+/// reads a color from that does not satisfy `fits`.
+static void noteColoredRead(Value value, StringRef noun,
+                            llvm::function_ref<bool(SymbolRefAttr)> fits,
+                            ColorNotes &notes) {
+  if (!isComputedValue(value))
+    return;
+  auto read = findColoredRead(value, fits);
+  if (!read)
+    return;
+  auto name = getHardwareName(read);
+  auto ceil = getCeilColor(type_cast<FIRRTLType>(read.getType()));
+  if (!name || !ceil)
+    return;
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  os << noun << " reads \"" << name->first << "\", which is colored " << *ceil;
+  notes.add(name->second, text);
+}
+
 /// Check that the source layer is compatible with the destination layer.
 /// Either the source and destination are identical, or the source-layer
 /// is a parent of the destination. For example `A` is compatible with `A.B.C`,
@@ -4684,14 +4782,25 @@ static LogicalResult verifyRegisterColors(Operation *op, FIRRTLBaseType regType,
   auto diag = op->emitOpError() << "reset value loses layer color: ";
   if (!lost)
     return diag << "the reset value is more colored than the register";
-  if (path.empty())
-    diag << "the ";
-  else
-    diag << "field '" << StringRef(path) << "' of the ";
-  diag << "reset value is ";
+  auto value =
+      describeValue(resetValue, path, "reset value", "the reset value");
+  auto reg = describeValue(op->getResult(0), path, "register", "the register");
+  diag << value.text << " is ";
   printColor(diag, lost->first);
-  diag << " but the register is ";
-  return printColor(diag, lost->second);
+  diag << " but " << reg.text << " is ";
+  printColor(diag, lost->second);
+  ColorNotes notes;
+  if (value.declaration)
+    notes.add(*value.declaration, value.text + " is declared here");
+  if (path.empty())
+    noteColoredRead(
+        resetValue, "the reset value",
+        [&](SymbolRefAttr color) {
+          return isColorAtMostExistence(color, lost->second, region);
+        },
+        notes);
+  notes.attachTo(diag);
+  return diag;
 }
 
 LogicalResult RegOp::verify() {
@@ -5288,24 +5397,6 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
   if (!destType.containsColor() && !srcType.containsColor() && !*context)
     return success();
 
-  auto emitLoss = [&](SymbolRefAttr srcLeaf, SymbolRefAttr destLeaf,
-                      StringRef path) {
-    auto diag = connect.emitOpError() << "connection loses layer color: ";
-    if (!path.empty())
-      diag << "field '" << path << "' of the ";
-    diag << "source is ";
-    if (srcLeaf)
-      diag << "colored " << srcLeaf;
-    else
-      diag << "uncolored";
-    diag << " but the destination is ";
-    if (destLeaf)
-      diag << "colored " << destLeaf;
-    else
-      diag << "uncolored";
-    return diag;
-  };
-
   // A side declared inside a layerblock is at least as colored as the layer.
   // A subaccess selects an element of its vector, so the declaration is the
   // vector's.  Which element is written depends on the index, so the index
@@ -5369,6 +5460,48 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
   if (failed(sideResult))
     return failure();
 
+  // Report that the leaf at `path` of `sinkValue`, of color `sinkColor`, is
+  // less colored than what reaches it from the leaf of `sourceValue`, of color
+  // `sourceColor`, under the conditions between the connect and the sink.
+  // Either the source or one of those conditions brings the color it loses.
+  auto emitLoss = [&](Value sourceValue, SymbolRefAttr sourceColor,
+                      Value sinkValue, SymbolRefAttr sinkColor, StringRef path,
+                      const Side &sink) -> LogicalResult {
+    auto fits = [&](SymbolRefAttr color) {
+      return isColorAtMostExistence(color, sinkColor, sink.region);
+    };
+    auto diag = connect.emitOpError() << "connection loses layer color: ";
+    ColorNotes notes;
+    if (!fits(sourceColor)) {
+      auto described = describeValue(sourceValue, path, "source", "the source");
+      diag << described.text << " is ";
+      printColor(diag, sourceColor);
+      if (described.declaration)
+        notes.add(*described.declaration, described.text + " is declared here");
+      if (path.empty())
+        noteColoredRead(sourceValue, "the source", fits, notes);
+    } else {
+      SmallVector<ColorSource> conditions;
+      appendContextSources(connect, sink.stop, conditions);
+      auto *condition = llvm::find_if(
+          conditions, [&](const ColorSource &c) { return !fits(c.color); });
+      assert(condition != conditions.end() &&
+             "a source that fits loses color only to a condition");
+      if (condition == conditions.end())
+        return diag;
+      diag << "the connect is under ";
+      printColorSource(diag, *condition, {condition->color, ""}, notes);
+    }
+    auto described =
+        describeValue(sinkValue, path, "destination", "the destination");
+    diag << " but " << described.text << " is ";
+    printColor(diag, sinkColor);
+    if (described.declaration)
+      notes.add(*described.declaration, described.text + " is declared here");
+    notes.attachTo(diag);
+    return diag;
+  };
+
   // Walk the two types in parallel.  A flipped field flows from destination to
   // source, so the walk swaps sides on a flip exactly as type equivalence
   // does; without the swap the check is inverted on every ready-valid bundle.
@@ -5379,6 +5512,7 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
         auto dType = type_cast<FIRRTLBaseType>(flipped ? srcLeaf : destLeaf);
         auto sType = type_cast<FIRRTLBaseType>(flipped ? destLeaf : srcLeaf);
         const auto &d = flipped ? src : dest;
+        auto sinkValue = flipped ? connect.getSrc() : connect.getDest();
         auto sourceValue = flipped ? connect.getDest() : connect.getSrc();
         // The source color joined with the context color is what actually
         // reaches the destination.
@@ -5403,7 +5537,8 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
         }
         if (isColorAtMostExistence(*source, dType.getColor(), d.region))
           return success();
-        return emitLoss(*source, dType.getColor(), path);
+        return emitLoss(sourceValue, sType.getColor(), sinkValue,
+                        dType.getColor(), path, d);
       });
 }
 

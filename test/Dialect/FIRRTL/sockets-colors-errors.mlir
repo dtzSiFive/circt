@@ -41,12 +41,14 @@ firrtl.circuit "Top" {
 // still not escape to an uncolored sink: the connect rule says so.
 firrtl.circuit "Top" {
   firrtl.layer @A bind {}
+  // expected-note @below {{destination "irq_o" is declared here}}
   firrtl.module @Top(in %p: !firrtl.uint<1>, out %irq_o: !firrtl.uint<1>) {
+    // expected-note @below {{source "cfg" is declared here}}
     %cfg, %cfg_cap = firrtl.socket interesting_name : !firrtl.colored<uint<1>, @A>, !firrtl.socket<uint<1>, @A>
     firrtl.layerblock @A {
       firrtl.drive %cfg_cap, %p : !firrtl.uint<1>, !firrtl.socket<uint<1>, @A>
     }
-    // expected-error @below {{connection loses layer color: source is colored @A but the destination is uncolored}}
+    // expected-error @below {{connection loses layer color: source "cfg" is colored @A but destination "irq_o" is uncolored}}
     firrtl.connect %irq_o, %cfg : !firrtl.uint<1>, !firrtl.colored<uint<1>, @A>
   }
 }
@@ -56,13 +58,15 @@ firrtl.circuit "Top" {
 // The same escape through an expression: its result joins the color.
 firrtl.circuit "Top" {
   firrtl.layer @A bind {}
+  // expected-note @below {{destination "irq_o" is declared here}}
   firrtl.module @Top(in %p: !firrtl.uint<1>, out %irq_o: !firrtl.uint<1>) {
+    // expected-note @below {{the source reads "cfg", which is colored @A}}
     %cfg, %cfg_cap = firrtl.socket interesting_name : !firrtl.colored<uint<1>, @A>, !firrtl.socket<uint<1>, @A>
     firrtl.layerblock @A {
       firrtl.drive %cfg_cap, %p : !firrtl.uint<1>, !firrtl.socket<uint<1>, @A>
     }
     %n = firrtl.not %cfg : (!firrtl.colored<uint<1>, @A>) -> !firrtl.colored<uint<1>, @A>
-    // expected-error @below {{connection loses layer color: source is colored @A but the destination is uncolored}}
+    // expected-error @below {{connection loses layer color: the source is colored @A but destination "irq_o" is uncolored}}
     firrtl.connect %irq_o, %n : !firrtl.uint<1>, !firrtl.colored<uint<1>, @A>
   }
 }
