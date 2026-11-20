@@ -127,6 +127,28 @@ firrtl.circuit "Top" {
     %r = firrtl.regreset %clock, %reset, %c0 : !firrtl.clock, !firrtl.uint<1>, !firrtl.uint<8>, !firrtl.colored<uint<8>, @DV>
   }
 
+  // The reset value may be narrower than the register.
+  // CHECK-LABEL: firrtl.module @RegResetNarrow
+  // CHECK-NEXT:    %[[C:.+]] = firrtl.constant 0
+  // CHECK-NEXT:    firrtl.layerblock @DV {
+  // CHECK-NEXT:      %r_DV = firrtl.regreset %clock, %reset, %[[C]] : !firrtl.clock, !firrtl.uint<1>, !firrtl.uint<1>, !firrtl.uint<32>
+  firrtl.module @RegResetNarrow(in %clock: !firrtl.clock, in %reset: !firrtl.uint<1>) {
+    %c0 = firrtl.constant 0 : !firrtl.uint<1>
+    %r = firrtl.regreset %clock, %reset, %c0 : !firrtl.clock, !firrtl.uint<1>, !firrtl.uint<1>, !firrtl.colored<uint<32>, @DV>
+  }
+
+  // A split reset value may be narrower than the register, part by part.
+  // CHECK-LABEL: firrtl.module @RegResetNarrowSplit
+  // CHECK-NEXT:    %init = firrtl.wire : !firrtl.bundle<a: uint<4>>
+  // CHECK-NEXT:    %r = firrtl.regreset %clock, %reset, %init : !firrtl.clock, !firrtl.uint<1>, !firrtl.bundle<a: uint<4>>, !firrtl.bundle<a: uint<8>>
+  // CHECK-NEXT:    firrtl.layerblock @DV {
+  // CHECK-NEXT:      %init_DV = firrtl.wire : !firrtl.bundle<b: uint<4>>
+  // CHECK-NEXT:      %r_DV = firrtl.regreset %clock, %reset, %init_DV : !firrtl.clock, !firrtl.uint<1>, !firrtl.bundle<b: uint<4>>, !firrtl.bundle<b: uint<8>>
+  firrtl.module @RegResetNarrowSplit(in %clock: !firrtl.clock, in %reset: !firrtl.uint<1>) {
+    %init = firrtl.wire : !firrtl.bundle<a: uint<4>, b: colored<uint<4>, @DV>>
+    %r = firrtl.regreset %clock, %reset, %init : !firrtl.clock, !firrtl.uint<1>, !firrtl.bundle<a: uint<4>, b: colored<uint<4>, @DV>>, !firrtl.bundle<a: uint<8>, b: colored<uint<8>, @DV>>
+  }
+
   // A nested color needs a nested layerblock, and the ancestor's block is
   // created around it.  The ancestor's own operations stay ahead of the nested
   // block, so what the nested block captures is defined before it.

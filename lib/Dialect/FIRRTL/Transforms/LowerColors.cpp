@@ -351,14 +351,19 @@ void ColorSplitter::splitDecl(Operation *op, Value result, FIRRTLType type,
                   .getResult();
             })
             .Case<RegResetOp>([&](RegResetOp reg) -> Value {
+              // A reset value has the register's shape, not its widths.
+              // A narrower one is extended where every reset value is.
+              auto hasPartShape = [&](Value value) {
+                return areTypesEquivalentIgnoringColors(
+                    partType, type_cast<FIRRTLType>(value.getType()));
+              };
               Value resetValue = partOf(reg.getResetValue(), color);
-              if (resetValue && resetValue.getType() != partType)
+              if (resetValue && !hasPartShape(resetValue))
                 resetValue = {};
               // A reset value less colored than the register is whole, in a
               // block around this one.
               auto whole = resolve(reg.getResetValue());
-              if (!resetValue && type_cast<FIRRTLBaseType>(whole.getType())
-                                         .getAllColorDroppedType() == partType)
+              if (!resetValue && hasPartShape(whole))
                 resetValue = whole;
               if (!resetValue) {
                 reject(op) << "the reset value of a partially colored register "
