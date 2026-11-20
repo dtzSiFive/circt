@@ -119,3 +119,25 @@ firrtl.circuit "Test" {
     firrtl.attach %v_i, %base : !firrtl.colored<analog<1>, @A>, !firrtl.analog<1>
   }
 }
+
+// -----
+
+// The conditions around an attach need a join.
+firrtl.circuit "Test" {
+  firrtl.layer @A bind {}
+  firrtl.layer @B bind {}
+  firrtl.module @Test() {
+    %a = firrtl.wire : !firrtl.colored<uint<1>, @A>
+    %b = firrtl.wire : !firrtl.colored<uint<1>, @B>
+    // expected-note @below {{the 'when' is here}}
+    firrtl.when %a : !firrtl.colored<uint<1>, @A> {
+      // expected-note @below {{the 'when' is here}}
+      firrtl.when %b : !firrtl.colored<uint<1>, @B> {
+        %x = firrtl.wire : !firrtl.analog<1>
+        %y = firrtl.wire : !firrtl.analog<1>
+        // expected-error @below {{cannot combine the 'when' condition "b" colored @B with the 'when' condition "a" colored @A: the layer hierarchy is a tree, so these colors have no join}}
+        firrtl.attach %x, %y : !firrtl.analog<1>, !firrtl.analog<1>
+      }
+    }
+  }
+}

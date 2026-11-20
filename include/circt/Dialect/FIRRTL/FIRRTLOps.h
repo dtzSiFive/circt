@@ -215,6 +215,67 @@ template <typename ConcreteOp>
 class ColorFlowLeafwise
     : public OpTrait::TraitBase<ConcreteOp, ColorFlowLeafwise> {};
 
+/// Something that brings a layer color to where it is used, for a diagnostic
+/// that names where two colors with no join come from.
+struct ColorSource {
+  enum class Kind {
+    /// A value that is read, or only its type when the value is not known.
+    Value,
+    /// The condition of a `when`.
+    When,
+    /// The subject of a `match`.
+    Match,
+    /// A layerblock, whose layer is the color.
+    LayerBlock,
+  };
+
+  /// A value that is read.  Its color is the join of its leaves' colors.
+  /// `noun` is how to refer to it when it is not part of named hardware, as
+  /// in "operand 1", and `role` is put before its name, as in "clock".
+  static ColorSource read(Value value, StringRef noun, StringRef role = {});
+
+  /// A value known only by its type, referred to as `noun`.
+  static ColorSource readType(FIRRTLType type, StringRef noun);
+
+  /// A `when`, `match` or layerblock that colors what is inside it.
+  static ColorSource around(Operation *op, mlir::SymbolRefAttr color);
+
+  /// A layerblock known only by its layer.
+  static ColorSource layerBlock(mlir::SymbolRefAttr layer);
+
+  Kind kind = Kind::Value;
+  /// The color brought.  For a value, the join of its leaves' colors, or null
+  /// when two of them have no join.
+  mlir::SymbolRefAttr color;
+  /// The value read, or null.
+  Value value;
+  /// The type read.
+  FIRRTLType type;
+  /// The leaf of `type` that brings `color`, as a path below the value, when
+  /// one has been picked already.  Otherwise a leaf is picked when the source
+  /// is reported: one whose color has no join with the other source's.
+  std::optional<std::string> leaf;
+  /// How to refer to the value when it is not part of named hardware.
+  std::string noun;
+  /// What is put before the name of the value.
+  std::string role;
+  /// The `when`, `match` or layerblock, or null for a layerblock known only
+  /// by its layer.
+  Operation *op = nullptr;
+};
+
+/// Report on `diag` that the colors brought by `lhs` and `rhs` have no join,
+/// naming each source, with a note at each source's location that differs
+/// from the diagnostic's.
+InFlightDiagnostic &emitSiblingColors(InFlightDiagnostic &diag,
+                                      const ColorSource &lhs,
+                                      const ColorSource &rhs);
+
+/// Report on `diag` that two leaves of the value or type read by `source` have
+/// colors with no join.  The source's own color must be null.
+InFlightDiagnostic &emitSiblingLeaves(InFlightDiagnostic &diag,
+                                      const ColorSource &source);
+
 // This is a summary of a FIRRTL::MemOp. It defines the relevant properties of
 // the FIRRTL memory, and can be constructed by parsing its attributes.
 struct FirMemory {

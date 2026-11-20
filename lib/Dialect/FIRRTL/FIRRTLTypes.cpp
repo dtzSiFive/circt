@@ -1593,9 +1593,15 @@ static LogicalResult walkTypePairs(
   auto aVector = type_dyn_cast<FVectorType>(a);
   auto bVector = type_dyn_cast<FVectorType>(b);
   if (aVector && bVector &&
-      aVector.getNumElements() == bVector.getNumElements())
-    return walkTypePairs(aVector.getElementType(), bVector.getElementType(),
-                         path, flipped, fn);
+      aVector.getNumElements() == bVector.getNumElements()) {
+    // The elements share one type, so the first stands for all of them.
+    auto size = path.size();
+    path.append("[0]");
+    auto result = walkTypePairs(aVector.getElementType(),
+                                bVector.getElementType(), path, flipped, fn);
+    path.resize(size);
+    return result;
+  }
 
   auto aEnum = type_dyn_cast<FEnumType>(a);
   auto bEnum = type_dyn_cast<FEnumType>(b);

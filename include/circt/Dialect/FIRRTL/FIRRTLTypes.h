@@ -355,8 +355,10 @@ bool containsLeaflessEnum(FIRRTLType type);
 /// and enums field by field when their field counts agree, vectors of one
 /// length by their element type, and aliases by the type they name.  An enum
 /// with no leaf is not walked into.  `fn` gets each pair of types the walk
-/// stops at, the path of field names to them, and whether an odd number of
-/// flipped fields lies on that path.  The walk stops at the first failure.
+/// stops at, the path to them, and whether an odd number of flipped fields
+/// lies on that path.  The path is written as an access below a value of the
+/// type: field and variant names joined by dots, and `[0]` for the elements of
+/// a vector, which all share one type.  The walk stops at the first failure.
 LogicalResult walkTypePairs(
     FIRRTLType a, FIRRTLType b,
     llvm::function_ref<LogicalResult(FIRRTLType, FIRRTLType, StringRef, bool)>

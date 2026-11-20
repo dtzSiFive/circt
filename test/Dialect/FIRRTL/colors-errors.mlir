@@ -109,9 +109,11 @@ firrtl.circuit "Test" {
     firrtl.layer @Perf bind {}
   }
   firrtl.module @Test() {
+    // expected-note @below {{"t" is declared here}}
     %t = firrtl.wire : !firrtl.colored<uint<8>, @DV::@Trace>
+    // expected-note @below {{"p" is declared here}}
     %p = firrtl.wire : !firrtl.colored<uint<8>, @DV::@Perf>
-    // expected-error @below {{cannot combine values colored @DV::@Trace and @DV::@Perf: the layer hierarchy is a tree, so these colors have no join}}
+    // expected-error @below {{cannot combine "t" colored @DV::@Trace with "p" colored @DV::@Perf: the layer hierarchy is a tree, so these colors have no join}}
     // expected-error @below {{failed to infer returned types}}
     %sum = firrtl.add %t, %p : (!firrtl.colored<uint<8>, @DV::@Trace>, !firrtl.colored<uint<8>, @DV::@Perf>) -> !firrtl.colored<uint<9>, @DV::@Trace>
   }
@@ -434,9 +436,11 @@ firrtl.circuit "Test" {
     firrtl.layer @Perf bind {}
   }
   firrtl.module @Test() {
+    // expected-note @below {{"t" is declared here}}
     %t = firrtl.wire : !firrtl.colored<uint<4>, @DV::@Trace>
+    // expected-note @below {{"p" is declared here}}
     %p = firrtl.wire : !firrtl.colored<uint<4>, @DV::@Perf>
-    // expected-error @below {{has operands with sibling layer colors, which have no join for the result to carry}}
+    // expected-error @below {{cannot combine "t" colored @DV::@Trace with "p" colored @DV::@Perf: the layer hierarchy is a tree, so these colors have no join}}
     %v = firrtl.verbatim.expr "{{0}}{{1}}"(%t, %p) : (!firrtl.colored<uint<4>, @DV::@Trace>, !firrtl.colored<uint<4>, @DV::@Perf>) -> !firrtl.colored<uint<8>, @DV::@Trace>
   }
 }
@@ -528,9 +532,9 @@ firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
   firrtl.layer @Debug bind {}
   firrtl.module @Test() {
-    // expected-error @below {{contains hardware whose layer color has no join with the layer block's layer}}
+    // expected-error @below {{cannot combine "w" colored @Debug with the enclosing layerblock of @DV: the layer hierarchy is a tree, so these colors have no join}}
     firrtl.layerblock @DV {
-      // expected-note @below {{hardware is defined here}}
+      // expected-note @below {{"w" is declared here}}
       %w = firrtl.wire : !firrtl.colored<uint<8>, @Debug>
     }
   }
@@ -702,9 +706,11 @@ firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
   firrtl.layer @Debug bind {}
   firrtl.module @Test(in %clock: !firrtl.clock, in %en: !firrtl.uint<1>) {
+    // expected-note @below {{"a" is declared here}}
     %a = firrtl.wire : !firrtl.colored<uint<8>, @DV>
+    // expected-note @below {{"b" is declared here}}
     %b = firrtl.wire : !firrtl.colored<uint<8>, @Debug>
-    // expected-error @below {{reads values, or is under conditions or layerblocks, with sibling layer colors, which have no join}}
+    // expected-error @below {{cannot combine "a" colored @DV with "b" colored @Debug: the layer hierarchy is a tree, so these colors have no join}}
     firrtl.printf %clock, %en, "%x %x"(%a, %b) : !firrtl.clock, !firrtl.uint<1>, !firrtl.colored<uint<8>, @DV>, !firrtl.colored<uint<8>, @Debug>
   }
 }
@@ -715,9 +721,11 @@ firrtl.circuit "Test" {
   firrtl.layer @DV bind {}
   firrtl.layer @Debug bind {}
   firrtl.module @Test(in %clock: !firrtl.clock, in %en: !firrtl.uint<1>) {
+    // expected-note @below {{"a" is declared here}}
     %a = firrtl.wire : !firrtl.colored<uint<8>, @DV>
+    // expected-note @below {{the layerblock of @Debug is here}}
     firrtl.layerblock @Debug {
-      // expected-error @below {{reads values, or is under conditions or layerblocks, with sibling layer colors, which have no join}}
+      // expected-error @below {{cannot combine "a" colored @DV with the enclosing layerblock of @Debug: the layer hierarchy is a tree, so these colors have no join}}
       firrtl.printf %clock, %en, "%x"(%a) : !firrtl.clock, !firrtl.uint<1>, !firrtl.colored<uint<8>, @DV>
     }
   }
@@ -731,9 +739,11 @@ firrtl.circuit "Test" {
   firrtl.module @Test(in %clock: !firrtl.clock, in %en: !firrtl.uint<1>) {
     %a = firrtl.wire : !firrtl.colored<uint<1>, @DV>
     %b = firrtl.wire : !firrtl.colored<uint<1>, @Debug>
+    // expected-note @below {{the 'when' is here}}
     firrtl.when %a : !firrtl.colored<uint<1>, @DV> {
+      // expected-note @below {{the 'when' is here}}
       firrtl.when %b : !firrtl.colored<uint<1>, @Debug> {
-        // expected-error @below {{reads values, or is under conditions or layerblocks, with sibling layer colors, which have no join}}
+        // expected-error @below {{cannot combine the 'when' condition "b" colored @Debug with the 'when' condition "a" colored @DV: the layer hierarchy is a tree, so these colors have no join}}
         firrtl.printf %clock, %en, "hi" : !firrtl.clock, !firrtl.uint<1>
       }
     }
@@ -788,9 +798,11 @@ firrtl.circuit "Test" {
     firrtl.layer @Perf bind {}
   }
   firrtl.module @Test(in %s: !firrtl.uint<1>,
+                      // expected-note @below {{"a.x" is declared here}}
                       in %a: !firrtl.bundle<x: colored<uint<1>, @DV::@Trace>, y: uint<1>>,
+                      // expected-note @below {{"b.x" is declared here}}
                       in %b: !firrtl.bundle<x: colored<uint<1>, @DV::@Perf>, y: uint<1>>) {
-    // expected-error @below {{cannot combine values colored @DV::@Trace and @DV::@Perf: the layer hierarchy is a tree, so these colors have no join}}
+    // expected-error @below {{cannot combine "a.x" colored @DV::@Trace with "b.x" colored @DV::@Perf: the layer hierarchy is a tree, so these colors have no join}}
     // expected-error @below {{failed to infer returned types}}
     %m = firrtl.mux(%s, %a, %b) : (!firrtl.uint<1>, !firrtl.bundle<x: colored<uint<1>, @DV::@Trace>, y: uint<1>>, !firrtl.bundle<x: colored<uint<1>, @DV::@Perf>, y: uint<1>>) -> !firrtl.bundle<x: colored<uint<1>, @DV::@Trace>, y: uint<1>>
   }
@@ -805,9 +817,124 @@ firrtl.circuit "Test" {
     firrtl.layer @Trace bind {}
     firrtl.layer @Perf bind {}
   }
+  // expected-note @below {{"a.x" is declared here}}
   firrtl.module @Test(in %a: !firrtl.bundle<x: colored<uint<1>, @DV::@Trace>, y: colored<uint<1>, @DV::@Perf>>) {
-    // expected-error @below {{operand has leaves with sibling layer colors, which have no join}}
+    // expected-error @below {{cannot combine "a.x" colored @DV::@Trace with "a.y" colored @DV::@Perf: the layer hierarchy is a tree, so these colors have no join}}
     // expected-error @below {{failed to infer returned types}}
     %s = firrtl.int.sizeof %a : (!firrtl.bundle<x: colored<uint<1>, @DV::@Trace>, y: colored<uint<1>, @DV::@Perf>>) -> !firrtl.uint<32>
+  }
+}
+
+// -----
+
+// The conditions and layerblocks around a connect need a join too, and the
+// diagnostic names the two that have none.
+firrtl.circuit "Test" {
+  firrtl.layer @DV bind {}
+  firrtl.layer @Debug bind {}
+  firrtl.module @Test(in %x: !firrtl.uint<8>) {
+    %c = firrtl.wire : !firrtl.colored<uint<1>, @DV>
+    // expected-note @below {{the layerblock of @Debug is here}}
+    firrtl.layerblock @Debug {
+      %w = firrtl.wire : !firrtl.uint<8>
+      // expected-note @below {{the 'when' is here}}
+      firrtl.when %c : !firrtl.colored<uint<1>, @DV> {
+        // expected-error @below {{cannot combine the 'when' condition "c" colored @DV with the enclosing layerblock of @Debug: the layer hierarchy is a tree, so these colors have no join}}
+        firrtl.connect %w, %x : !firrtl.uint<8>, !firrtl.uint<8>
+      }
+    }
+  }
+}
+
+// -----
+
+// What a connect drives is the join of its source and the conditions between
+// it and the destination.
+firrtl.circuit "Test" {
+  firrtl.layer @DV bind {}
+  firrtl.layer @Debug bind {}
+  firrtl.module @Test() {
+    %c = firrtl.wire : !firrtl.colored<uint<1>, @DV>
+    // expected-note @below {{source "s" is declared here}}
+    %s = firrtl.wire : !firrtl.colored<uint<8>, @Debug>
+    %w = firrtl.wire : !firrtl.colored<uint<8>, @Debug>
+    // expected-note @below {{the 'when' is here}}
+    firrtl.when %c : !firrtl.colored<uint<1>, @DV> {
+      // expected-error @below {{cannot combine source "s" colored @Debug with the 'when' condition "c" colored @DV: the layer hierarchy is a tree, so these colors have no join}}
+      firrtl.connect %w, %s : !firrtl.colored<uint<8>, @Debug>, !firrtl.colored<uint<8>, @Debug>
+    }
+  }
+}
+
+// -----
+
+// A colored index reaches the element it selects, which has a color of its
+// own.
+firrtl.circuit "Test" {
+  firrtl.layer @A bind {}
+  firrtl.layer @B bind {}
+  firrtl.module @Test() {
+    %v = firrtl.wire : !firrtl.vector<colored<uint<8>, @A>, 4>
+    // expected-note @below {{"i" is declared here}}
+    %i = firrtl.wire : !firrtl.colored<uint<2>, @B>
+    // expected-error @below {{cannot combine "i" colored @B with an element of "v" colored @A: the layer hierarchy is a tree, so these colors have no join}}
+    %e = firrtl.subaccess %v[%i] : !firrtl.vector<colored<uint<8>, @A>, 4>, !firrtl.colored<uint<2>, @B>
+  }
+}
+
+// -----
+
+// Hardware with no name of its own is pointed at by a note.
+firrtl.circuit "Test" {
+  firrtl.layer @DV bind {}
+  firrtl.layer @Debug bind {}
+  firrtl.module @Test() {
+    %c = firrtl.wire : !firrtl.colored<uint<1>, @Debug>
+    // expected-error @below {{cannot combine hardware colored @Debug with the enclosing layerblock of @DV: the layer hierarchy is a tree, so these colors have no join}}
+    firrtl.layerblock @DV {
+      // expected-note @below {{hardware is defined here}}
+      %n = firrtl.not %c : (!firrtl.colored<uint<1>, @Debug>) -> !firrtl.colored<uint<1>, @Debug>
+    }
+  }
+}
+
+// -----
+
+// A cast collapses its operand to one leaf, so the operand's leaves need a
+// join.
+firrtl.circuit "Test" {
+  firrtl.layer @A bind {}
+  firrtl.layer @B bind {}
+  firrtl.module @Test() {
+    %e = firrtl.wire : !firrtl.enum<a: colored<uint<8>, @A>, b: colored<uint<8>, @B>>
+    // expected-error @below {{cannot combine field 'a' of the operand colored @A with field 'b' of the operand colored @B: the layer hierarchy is a tree, so these colors have no join}}
+    // expected-error @below {{failed to infer returned types}}
+    %u = firrtl.asUInt %e : (!firrtl.enum<a: colored<uint<8>, @A>, b: colored<uint<8>, @B>>) -> !firrtl.uint<8>
+  }
+}
+
+// -----
+
+// The tag of an enum exists wherever any variant does.
+firrtl.circuit "Test" {
+  firrtl.layer @A bind {}
+  firrtl.layer @B bind {}
+  firrtl.module @Test() {
+    // expected-note @below {{"e.a" is declared here}}
+    %e = firrtl.wire : !firrtl.enum<a: colored<uint<8>, @A>, b: colored<uint<8>, @B>>
+    // expected-error @below {{cannot combine "e.a" colored @A with "e.b" colored @B: the layer hierarchy is a tree, so these colors have no join}}
+    %t = firrtl.istag %e a : !firrtl.enum<a: colored<uint<8>, @A>, b: colored<uint<8>, @B>>
+  }
+}
+
+// -----
+
+firrtl.circuit "Test" {
+  firrtl.layer @A bind {}
+  firrtl.layer @B bind {}
+  firrtl.module @Test() {
+    %e = firrtl.wire : !firrtl.enum<a: colored<uint<8>, @A>, b: colored<uint<8>, @B>>
+    // expected-error @below {{cannot combine field 'a' of the input colored @A with field 'b' of the input colored @B: the layer hierarchy is a tree, so these colors have no join}}
+    %t = firrtl.tagextract %e : !firrtl.enum<a: colored<uint<8>, @A>, b: colored<uint<8>, @B>>
   }
 }

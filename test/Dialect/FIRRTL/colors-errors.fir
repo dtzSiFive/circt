@@ -51,3 +51,38 @@ circuit Top:
     output o : UInt<7>
     ; expected-error @below {{connection loses layer color: source is colored @DV but the destination is uncolored}}
     connect o, v[cj].inst.pc
+
+; // -----
+
+; A statement in a layerblock may not read hardware colored with a layer that
+; is not on the layerblock's path.
+FIRRTL version 7.0.0
+circuit Top:
+  layer D, bind:
+  layer Verification, bind:
+  public module Top:
+    input clock : Clock
+    input commit : UInt<1>
+    ; expected-note @below {{"wb_data" is declared here}}
+    input wb_data : UInt<64> color D
+    ; expected-note @below {{the layerblock of @Verification is here}}
+    layerblock Verification :
+      ; expected-error @below {{cannot combine "wb_data" colored @D with the enclosing layerblock of @Verification: the layer hierarchy is a tree, so these colors have no join}}
+      printf(clock, commit, "MT %x\n", wb_data)
+
+; // -----
+
+; An instance whose ports are colored with a sibling of the layerblock it is in.
+FIRRTL version 7.0.0
+circuit Top:
+  layer L, bind:
+  layer M, bind:
+  module Child:
+    input i : UInt<8> color M
+  public module Top:
+    input d : UInt<8>
+    ; expected-error @below {{cannot combine "c.i" colored @M with the enclosing layerblock of @L: the layer hierarchy is a tree, so these colors have no join}}
+    layerblock L :
+      ; expected-note @below {{"c.i" is declared here}}
+      inst c of Child
+      connect c.i, d

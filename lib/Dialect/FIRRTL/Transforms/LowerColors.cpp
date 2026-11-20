@@ -279,12 +279,21 @@ void ColorSplitter::splitDecl(Operation *op, Value result, FIRRTLType type,
   // reading hardware that a disabled build deletes.
   if (isa<RegOp, RegResetOp>(op)) {
     SymbolRefAttr driven;
-    for (auto operand : op->getOperands().take_front(isa<RegOp>(op) ? 1 : 2)) {
+    auto gates = op->getOperands().take_front(isa<RegOp>(op) ? 1 : 2);
+    auto gateSource = [&](unsigned index) {
+      auto source = index == 0
+                        ? ColorSource::read(gates[0], "the clock", "clock")
+                        : ColorSource::read(gates[1], "the reset", "reset");
+      source.color =
+          getFloorColor(type_cast<FIRRTLType>(gates[index].getType()));
+      return source;
+    };
+    for (auto [index, operand] : llvm::enumerate(gates)) {
       auto color = getFloorColor(type_cast<FIRRTLType>(operand.getType()));
       auto joined = joinColors(driven, color);
       if (!joined) {
-        reject(op) << "the clock and reset of this register have sibling "
-                      "colors, which have no join in the layer hierarchy";
+        auto diag = reject(op);
+        emitSiblingColors(diag, gateSource(0), gateSource(index));
         return;
       }
       driven = *joined;
@@ -567,7 +576,8 @@ void ColorSplitter::moveStatement(Operation *op) {
   // A statement that reads colored data only happens where that data exists, so
   // it moves to the join of the colors it reads.
   SymbolRefAttr color;
-  for (auto operand : op->getOperands()) {
+  std::optional<ColorSource> colorSource;
+  for (auto [index, operand] : llvm::enumerate(op->getOperands())) {
     SymbolRefAttr operandColor;
     if (auto moved = movedValues.find(operand); moved != movedValues.end()) {
       operandColor = moved->second;
@@ -582,12 +592,18 @@ void ColorSplitter::moveStatement(Operation *op) {
       }
       operandColor = operandColors.front();
     }
+    // A moved value has dropped its color, so the source records it.
+    auto source = ColorSource::read(operand, ("operand " + Twine(index)).str());
+    source.color = operandColor;
+    source.leaf = "";
     auto joined = joinColors(color, operandColor);
     if (!joined) {
-      reject(op) << "this statement reads values with sibling colors, which "
-                    "have no join in the layer hierarchy";
+      auto diag = reject(op) << "this statement ";
+      emitSiblingColors(diag, *colorSource, source);
       return;
     }
+    if (*joined != color)
+      colorSource = source;
     color = *joined;
   }
   for (auto &operand : op->getOpOperands()) {
@@ -674,17 +690,21 @@ void ColorSplitter::processOp(Operation &op) {
 
   // The verifier checks this, but a color with no join with the layerblock
   // around it has no block to go to.
-  if (floor && colorInResults &&
-      llvm::any_of(op.getResults(), [&](Value value) {
-        auto type = type_dyn_cast<FIRRTLType>(value.getType());
-        if (!type || !type.containsColor())
-          return false;
-        auto ceil = getCeilColor(type);
-        return !ceil || !joinColors(*ceil, floor);
-      })) {
-    reject(&op) << "colored hardware in a layerblock of a sibling layer has no "
-                   "layerblock to be lowered into";
-    return;
+  if (floor && colorInResults) {
+    auto result = llvm::find_if(op.getResults(), [&](Value value) {
+      auto type = type_dyn_cast<FIRRTLType>(value.getType());
+      if (!type || !type.containsColor())
+        return false;
+      auto ceil = getCeilColor(type);
+      return !ceil || !joinColors(*ceil, floor);
+    });
+    if (result != op.getResults().end()) {
+      auto diag = reject(&op) << "colored hardware has no layerblock to be "
+                                 "lowered into, because this op ";
+      emitSiblingColors(diag, ColorSource::read(*result, "hardware"),
+                        ColorSource::layerBlock(floor));
+      return;
+    }
   }
 
   if (auto layerBlock = dyn_cast<LayerBlockOp>(op)) {

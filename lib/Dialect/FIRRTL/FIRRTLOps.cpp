@@ -317,37 +317,45 @@ static ParseResult parseNameKind(OpAsmParser &parser,
 // Layer Verification Utilities
 //===----------------------------------------------------------------------===//
 
-/// Where something in `block` exists: the layers that must all be enabled for
-/// it to be in a build.  These are the layers of the layer blocks around it,
-/// the layers its module enables if `moduleLayers`, and if `conditions`, the
-/// colors of the `when` conditions and `match` subjects around it.  The walk
-/// stops at the block `stop`.
-static LayerSet getExistenceIn(Block *block, bool moduleLayers,
-                               bool conditions = false, Block *stop = nullptr) {
-  LayerSet result;
-  auto insertColor = [&](SymbolRefAttr color) {
-    if (color)
-      result.insert(color);
-  };
+/// Visit each layer that something in `block` must have enabled to be in a
+/// build, with the op that requires it.  These are the layers of the layer
+/// blocks around it, the layers its module enables if `moduleLayers`, and if
+/// `conditions`, the colors of the `when` conditions and `match` subjects
+/// around it, null for an uncolored one.  The walk goes outward and stops at
+/// the block `stop`.
+static void
+walkExistenceIn(Block *block, bool moduleLayers, bool conditions, Block *stop,
+                llvm::function_ref<void(SymbolRefAttr, Operation *)> visit) {
   for (; block && block != stop; block = block->getParentOp()->getBlock()) {
     auto *parent = block->getParentOp();
     if (!parent)
       break;
     if (auto module = dyn_cast<FModuleLike>(parent)) {
-      if (moduleLayers) {
-        auto layers = module.getLayersAttr().getAsRange<SymbolRefAttr>();
-        result.insert(layers.begin(), layers.end());
-      }
+      if (moduleLayers)
+        for (auto layer : module.getLayersAttr().getAsRange<SymbolRefAttr>())
+          visit(layer, parent);
       break;
     }
     if (auto layerBlock = dyn_cast<LayerBlockOp>(parent))
-      result.insert(layerBlock.getLayerName());
+      visit(layerBlock.getLayerName(), parent);
     else if (auto when = dyn_cast<WhenOp>(parent); when && conditions)
-      insertColor(getColor(when.getCondition().getType()));
+      visit(getColor(when.getCondition().getType()), parent);
     else if (auto match = dyn_cast<MatchOp>(parent); match && conditions)
       walkLeafColors(type_cast<FIRRTLType>(match.getInput().getType()),
-                     insertColor);
+                     [&](SymbolRefAttr color) { visit(color, parent); });
   }
+}
+
+/// Where something in `block` exists: the layers that must all be enabled for
+/// it to be in a build.  See `walkExistenceIn`.
+static LayerSet getExistenceIn(Block *block, bool moduleLayers,
+                               bool conditions = false, Block *stop = nullptr) {
+  LayerSet result;
+  walkExistenceIn(block, moduleLayers, conditions, stop,
+                  [&](SymbolRefAttr layer, Operation *) {
+                    if (layer)
+                      result.insert(layer);
+                  });
   return result;
 }
 
@@ -406,6 +414,447 @@ static LayerSet getColoredExistenceAt(Operation *op, bool conditions = false,
 static std::optional<SymbolRefAttr> getContextColor(Operation *op,
                                                     Block *stop = nullptr) {
   return joinLayers(getColoredExistenceAt(op, /*conditions=*/true, stop));
+}
+
+//===----------------------------------------------------------------------===//
+// Layer color diagnostics
+//===----------------------------------------------------------------------===//
+
+/// Print a color into a diagnostic, or "uncolored" for the null color.
+static InFlightDiagnostic &printColor(InFlightDiagnostic &diag,
+                                      SymbolRefAttr color) {
+  if (color)
+    return diag << "colored " << color;
+  return diag << "uncolored";
+}
+
+/// Append `path`, an access below a value, to the name of the value.
+static void appendSubPath(std::string &name, StringRef path) {
+  if (path.empty())
+    return;
+  if (!name.empty() && path.front() != '[')
+    name += '.';
+  name += path;
+}
+
+/// The name of the hardware that `value` is part of, written the way the
+/// source writes it: the declaration, then the fields and elements selected,
+/// as in `io.enq[0].bits`.  An element selected by a dynamic index is written
+/// with the index's name, or `...` when the index has none.  Returns the name
+/// and the location of the declaration, or nullopt when `value` is not part of
+/// named hardware.
+// NOLINTBEGIN(misc-no-recursion)
+static std::optional<std::pair<std::string, Location>>
+getHardwareName(Value value) {
+  auto ref = getFieldRefFromValue(value);
+  auto root = ref.getValue();
+  if (auto subaccess = root.getDefiningOp<SubaccessOp>()) {
+    auto vector = getHardwareName(subaccess.getInput());
+    if (!vector)
+      return std::nullopt;
+    auto index = getHardwareName(subaccess.getIndex());
+    auto name = vector->first + "[" + (index ? index->first : "...") + "]";
+    // With no name for its root, getFieldName gives the path below it.
+    appendSubPath(name, getFieldName(ref).first);
+    return {{name, vector->second}};
+  }
+  // A port of a module that is still being parsed has no name yet.
+  if (auto arg = dyn_cast<BlockArgument>(root);
+      arg && !arg.getOwner()->getParentOp())
+    return std::nullopt;
+  auto [name, rootKnown] = getFieldName(ref);
+  if (!rootKnown)
+    return std::nullopt;
+  return {{name, root.getLoc()}};
+}
+// NOLINTEND(misc-no-recursion)
+
+namespace {
+/// How a diagnostic refers to a value: by name, with `role` before it, or as
+/// `noun` when the value is not part of named hardware.
+struct ValueDescription {
+  /// The words that refer to the value, such as `source "x.a"` or `field 'a'
+  /// of the source`.
+  std::string text;
+  /// Where the named hardware is declared.
+  std::optional<Location> declaration;
+};
+} // namespace
+
+/// Describe the part of `value` at `path` below it.
+static ValueDescription describeValue(Value value, StringRef path,
+                                      StringRef role, StringRef noun) {
+  ValueDescription result;
+  if (value) {
+    if (auto name = getHardwareName(value)) {
+      appendSubPath(name->first, path);
+      if (!role.empty())
+        result.text = (role + " ").str();
+      result.text += "\"" + name->first + "\"";
+      result.declaration = name->second;
+      return result;
+    }
+  }
+  if (!path.empty())
+    result.text = ("field '" + path + "' of ").str();
+  result.text += noun;
+  return result;
+}
+
+namespace {
+/// Notes for a diagnostic, each at a location the diagnostic and the notes
+/// before it do not already point at.
+struct ColorNotes {
+  SmallVector<std::pair<Location, std::string>, 2> notes;
+
+  void add(Location loc, std::string text) {
+    notes.push_back({loc, std::move(text)});
+  }
+
+  void attachTo(InFlightDiagnostic &diag) {
+    auto *diagnostic = diag.getUnderlyingDiagnostic();
+    if (!diagnostic)
+      return;
+    SmallVector<Location, 4> seen = {diagnostic->getLocation()};
+    for (auto &[loc, text] : notes) {
+      if (isa<UnknownLoc>(loc) || llvm::is_contained(seen, loc))
+        continue;
+      seen.push_back(loc);
+      diag.attachNote(loc) << text;
+    }
+  }
+};
+} // namespace
+
+/// Visit every leaf of `type` that `walkLeafColors` visits, in the same order,
+/// with the path to it below a value of the type, written as `walkTypePairs`
+/// writes one.  The walk stops at the first failure.
+// NOLINTBEGIN(misc-no-recursion)
+static LogicalResult walkLeafPaths(
+    FIRRTLType type, SmallString<32> &path,
+    llvm::function_ref<LogicalResult(SymbolRefAttr, StringRef)> visit) {
+  auto walkIn = [&](FIRRTLType element, StringRef access) {
+    auto size = path.size();
+    if (!path.empty() && !access.starts_with("["))
+      path.push_back('.');
+    path.append(access);
+    auto result = walkLeafPaths(element, path, visit);
+    path.resize(size);
+    return result;
+  };
+  if (auto bundle = type_dyn_cast<BundleType>(type)) {
+    for (auto &element : bundle)
+      if (failed(walkIn(element.type, element.name.getValue())))
+        return failure();
+    return success();
+  }
+  if (auto bundle = type_dyn_cast<OpenBundleType>(type)) {
+    for (auto &element : bundle)
+      if (failed(walkIn(element.type, element.name.getValue())))
+        return failure();
+    return success();
+  }
+  // The elements of a vector share one type, so the first stands for all of
+  // them, and an empty vector has no leaves.
+  if (auto vector = type_dyn_cast<FVectorType>(type)) {
+    if (vector.getNumElements() == 0)
+      return success();
+    return walkIn(vector.getElementType(), "[0]");
+  }
+  if (auto vector = type_dyn_cast<OpenVectorType>(type)) {
+    if (vector.getNumElements() == 0)
+      return success();
+    return walkIn(vector.getElementType(), "[0]");
+  }
+  if (auto enumType = type_dyn_cast<FEnumType>(type)) {
+    if (isLeaflessEnum(enumType))
+      return visit({}, path);
+    for (auto &element : enumType)
+      if (failed(walkIn(element.type, element.name.getValue())))
+        return failure();
+    return success();
+  }
+  if (auto alias = type_dyn_cast<BaseTypeAliasType>(type))
+    return walkLeafPaths(alias.getInnerType(), path, visit);
+  auto base = type_dyn_cast<FIRRTLBaseType>(type);
+  if (!base)
+    return success();
+  return visit(base.getColor(), path);
+}
+// NOLINTEND(misc-no-recursion)
+
+namespace {
+/// A leaf of a type: its color and the path to it.
+struct ColoredLeaf {
+  SymbolRefAttr color;
+  std::string path;
+};
+} // namespace
+
+/// The first leaf of `type` whose color has no join with `color`.
+static std::optional<ColoredLeaf> findLeafWithoutJoin(FIRRTLType type,
+                                                      SymbolRefAttr color) {
+  std::optional<ColoredLeaf> found;
+  SmallString<32> path;
+  (void)walkLeafPaths(type, path, [&](SymbolRefAttr leaf, StringRef at) {
+    if (joinColors(leaf, color))
+      return success();
+    found = {leaf, at.str()};
+    return failure();
+  });
+  return found;
+}
+
+/// Two leaves of `type` whose colors have no join.  The second is the first
+/// leaf whose color has no join with the leaves before it, and the first is
+/// the leaf whose color is the join of those.
+static std::optional<std::pair<ColoredLeaf, ColoredLeaf>>
+findSiblingLeaves(FIRRTLType type) {
+  std::optional<std::pair<ColoredLeaf, ColoredLeaf>> found;
+  SymbolRefAttr joined;
+  ColoredLeaf holder;
+  SmallString<32> path;
+  (void)walkLeafPaths(type, path, [&](SymbolRefAttr leaf, StringRef at) {
+    auto next = joinColors(joined, leaf);
+    if (!next) {
+      found = {holder, {leaf, at.str()}};
+      return failure();
+    }
+    if (*next != joined)
+      holder = {leaf, at.str()};
+    joined = *next;
+    return success();
+  });
+  return found;
+}
+
+ColorSource ColorSource::read(Value value, StringRef noun, StringRef role) {
+  ColorSource source;
+  source.value = value;
+  source.type = type_dyn_cast<FIRRTLType>(value.getType());
+  if (source.type)
+    source.color = getCeilColor(source.type).value_or(SymbolRefAttr());
+  source.noun = noun.str();
+  source.role = role.str();
+  return source;
+}
+
+ColorSource ColorSource::readType(FIRRTLType type, StringRef noun) {
+  ColorSource source;
+  source.type = type;
+  source.color = getCeilColor(type).value_or(SymbolRefAttr());
+  source.noun = noun.str();
+  return source;
+}
+
+ColorSource ColorSource::around(Operation *op, SymbolRefAttr color) {
+  ColorSource source;
+  source.kind = TypeSwitch<Operation *, Kind>(op)
+                    .Case<WhenOp>([](auto) { return Kind::When; })
+                    .Case<MatchOp>([](auto) { return Kind::Match; })
+                    .Case<LayerBlockOp>([](auto) { return Kind::LayerBlock; });
+  source.color = color;
+  source.op = op;
+  return source;
+}
+
+ColorSource ColorSource::layerBlock(SymbolRefAttr layer) {
+  ColorSource source;
+  source.kind = Kind::LayerBlock;
+  source.color = layer;
+  return source;
+}
+
+/// The leaf of `source` to report against a source of color `other`: the leaf
+/// already picked, or the first whose color has no join with `other`.  When
+/// `other` is not known, it is the first leaf of the source's own color.
+/// Returns nullopt when there is no such leaf.
+static std::optional<ColoredLeaf> pickLeaf(const ColorSource &source,
+                                           SymbolRefAttr other) {
+  if (source.kind != ColorSource::Kind::Value || source.leaf)
+    return ColoredLeaf{source.color, source.leaf.value_or("")};
+  if (!source.type)
+    return ColoredLeaf{source.color, ""};
+  if (other)
+    return findLeafWithoutJoin(source.type, other);
+  std::optional<ColoredLeaf> found;
+  SmallString<32> path;
+  if (source.color)
+    (void)walkLeafPaths(source.type, path,
+                        [&](SymbolRefAttr leaf, StringRef at) {
+                          if (leaf != source.color)
+                            return success();
+                          found = ColoredLeaf{leaf, at.str()};
+                          return failure();
+                        });
+  return found;
+}
+
+/// Print a color source, as `leaf` of it when it is a value.
+static void printColorSource(InFlightDiagnostic &diag,
+                             const ColorSource &source, const ColoredLeaf &leaf,
+                             ColorNotes &notes) {
+  switch (source.kind) {
+  case ColorSource::Kind::Value: {
+    auto described =
+        describeValue(source.value, leaf.path, source.role, source.noun);
+    diag << described.text << " ";
+    printColor(diag, leaf.color);
+    if (described.declaration)
+      notes.add(*described.declaration, described.text + " is declared here");
+    else if (auto *op = source.value ? source.value.getDefiningOp() : nullptr)
+      notes.add(op->getLoc(), source.noun + " is defined here");
+    return;
+  }
+  case ColorSource::Kind::When: {
+    auto condition = getHardwareName(cast<WhenOp>(source.op).getCondition());
+    if (condition)
+      diag << "the 'when' condition \"" << condition->first << "\" ";
+    else
+      diag << "a 'when' condition ";
+    printColor(diag, source.color);
+    notes.add(source.op->getLoc(), "the 'when' is here");
+    return;
+  }
+  case ColorSource::Kind::Match: {
+    auto subject = getHardwareName(cast<MatchOp>(source.op).getInput());
+    if (subject)
+      diag << "the 'match' subject \"" << subject->first << "\" ";
+    else
+      diag << "a 'match' subject ";
+    printColor(diag, source.color);
+    notes.add(source.op->getLoc(), "the 'match' is here");
+    return;
+  }
+  case ColorSource::Kind::LayerBlock: {
+    diag << "the enclosing layerblock of " << source.color;
+    if (source.op) {
+      std::string text;
+      llvm::raw_string_ostream os(text);
+      os << "the layerblock of " << source.color << " is here";
+      notes.add(source.op->getLoc(), text);
+    }
+    return;
+  }
+  }
+  llvm_unreachable("unknown color source");
+}
+
+/// Print `lhs` and `rhs`, at leaves with no join, as two sources that cannot
+/// be combined.
+static InFlightDiagnostic &printSiblingColors(InFlightDiagnostic &diag,
+                                              const ColorSource &lhs,
+                                              const ColoredLeaf &lhsLeaf,
+                                              const ColorSource &rhs,
+                                              const ColoredLeaf &rhsLeaf) {
+  ColorNotes notes;
+  diag << "cannot combine ";
+  printColorSource(diag, lhs, lhsLeaf, notes);
+  diag << " with ";
+  printColorSource(diag, rhs, rhsLeaf, notes);
+  diag << ": the layer hierarchy is a tree, so these colors have no join";
+  notes.attachTo(diag);
+  return diag;
+}
+
+InFlightDiagnostic &
+circt::firrtl::emitSiblingLeaves(InFlightDiagnostic &diag,
+                                 const ColorSource &source) {
+  auto leaves = source.type ? findSiblingLeaves(source.type) : std::nullopt;
+  assert(leaves && "a value whose leaves have a join has no sibling leaves");
+  if (!leaves)
+    return diag << "has leaves with sibling layer colors, which have no join";
+  return printSiblingColors(diag, source, leaves->first, source,
+                            leaves->second);
+}
+
+InFlightDiagnostic &circt::firrtl::emitSiblingColors(InFlightDiagnostic &diag,
+                                                     const ColorSource &lhs,
+                                                     const ColorSource &rhs) {
+  // A value whose leaves all have a join with the other source's color has
+  // two leaves of its own that have none.
+  auto lhsLeaf = pickLeaf(lhs, rhs.color);
+  if (!lhsLeaf)
+    return emitSiblingLeaves(diag, lhs);
+  auto rhsLeaf = pickLeaf(rhs, lhsLeaf->color);
+  if (!rhsLeaf)
+    return emitSiblingLeaves(diag, rhs);
+  return printSiblingColors(diag, lhs, *lhsLeaf, rhs, *rhsLeaf);
+}
+
+/// Append the `when` conditions, `match` subjects and layerblocks around `op`
+/// that color it, up to the block `stop`, innermost first.
+static void appendContextSources(Operation *op, Block *stop,
+                                 SmallVectorImpl<ColorSource> &sources) {
+  walkExistenceIn(op->getBlock(), /*moduleLayers=*/false, /*conditions=*/true,
+                  stop, [&](SymbolRefAttr color, Operation *around) {
+                    if (color)
+                      sources.push_back(ColorSource::around(around, color));
+                  });
+}
+
+/// Two of `sources` whose colors have no join, or nullopt when all of them
+/// have one.  The second is the first source whose color has no join with
+/// those before it, and the first is the source whose color is the join of
+/// those.
+static std::optional<std::pair<size_t, size_t>>
+findSiblingSources(ArrayRef<ColorSource> sources) {
+  SymbolRefAttr joined;
+  size_t holder = 0;
+  for (auto [index, source] : llvm::enumerate(sources)) {
+    auto next = joinColors(joined, source.color);
+    if (!next)
+      return std::make_pair(holder, index);
+    if (*next != joined)
+      holder = index;
+    joined = *next;
+  }
+  return std::nullopt;
+}
+
+/// Report that the `when` conditions, `match` subjects and layerblocks around
+/// `op` have colors with no join.
+static InFlightDiagnostic &emitContextSiblings(InFlightDiagnostic &diag,
+                                               Operation *op) {
+  SmallVector<ColorSource> sources;
+  appendContextSources(op, /*stop=*/nullptr, sources);
+  auto siblings = findSiblingSources(sources);
+  assert(siblings && "the colors around the op have a join");
+  if (!siblings)
+    return diag;
+  return emitSiblingColors(diag, sources[siblings->first],
+                           sources[siblings->second]);
+}
+
+/// An operand as a color source, referred to as "operand N" when it is not
+/// part of named hardware.
+static ColorSource readOperand(Value operand, unsigned index) {
+  return ColorSource::read(operand, ("operand " + Twine(index)).str());
+}
+
+/// Report two of the colors that `op` reads in its operands, or the
+/// layerblocks and colored conditions around it, that have no join.  At least
+/// two must have none.
+static InFlightDiagnostic &emitReadSiblings(InFlightDiagnostic &diag,
+                                            Operation *op, bool context) {
+  SmallVector<ColorSource> sources;
+  for (auto [index, operand] : llvm::enumerate(op->getOperands())) {
+    auto type = type_dyn_cast<FIRRTLType>(operand.getType());
+    if (!type || !type.containsColor())
+      continue;
+    auto source = readOperand(operand, index);
+    if (!getCeilColor(type))
+      return emitSiblingLeaves(diag, source);
+    sources.push_back(source);
+  }
+  if (context)
+    appendContextSources(op, /*stop=*/nullptr, sources);
+  auto siblings = findSiblingSources(sources);
+  assert(siblings && "what the op reads has a join");
+  if (!siblings)
+    return diag;
+  return emitSiblingColors(diag, sources[siblings->first],
+                           sources[siblings->second]);
 }
 
 /// Check that the source layer is compatible with the destination layer.
@@ -1933,9 +2382,8 @@ static LogicalResult verifyStatementColors(Operation *op) {
   }
   if (color)
     return success();
-  return op->emitOpError() << "reads values, or is under conditions or "
-                              "layerblocks, with sibling layer colors, which "
-                              "have no join";
+  auto diag = op->emitOpError();
+  return emitReadSiblings(diag, op, /*context=*/true);
 }
 
 /// Verify that every layer color written in a type names a real layer.  A
@@ -4173,14 +4621,6 @@ findLeafLosingColor(FIRRTLBaseType dst, FIRRTLBaseType src,
   return found;
 }
 
-/// Print a color into a diagnostic, or "uncolored" for the null color.
-static InFlightDiagnostic &printColor(InFlightDiagnostic &diag,
-                                      SymbolRefAttr color) {
-  if (color)
-    return diag << "colored " << color;
-  return diag << "uncolored";
-}
-
 /// Check the gain-only law on a register's operands.  They are operands of a
 /// declaration, not connects, so the connect checker never sees them.
 ///
@@ -4840,10 +5280,10 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
     return success();
 
   auto context = getContextColor(connect);
-  if (!context)
-    return connect.emitOpError()
-           << "is under 'when' conditions and layerblocks whose layer "
-              "colors are incomparable, so the connect has no color";
+  if (!context) {
+    auto diag = connect.emitOpError();
+    return emitContextSiblings(diag, connect);
+  }
 
   if (!destType.containsColor() && !srcType.containsColor() && !*context)
     return success();
@@ -4879,6 +5319,8 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
   struct Side {
     LayerSet region;
     SymbolRefAttr context;
+    /// The block of the declaration, where the conditions in `context` stop.
+    Block *stop;
   };
   LogicalResult sideResult = success();
   FieldRefCache refs;
@@ -4891,7 +5333,7 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
     auto *decl = root.getDefiningOp();
     auto region = decl ? getColoredExistenceAt(decl) : LayerSet();
     if (!isSink)
-      return {region, {}};
+      return {region, {}, root.getParentBlock()};
     // The conditions around both the declaration and the connect were found
     // comparable above, so the ones between them are too.
     auto between = getContextColor(connect, root.getParentBlock());
@@ -4919,7 +5361,7 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
       sideResult = failure();
       break;
     }
-    return {region, between.value_or(SymbolRefAttr())};
+    return {region, between.value_or(SymbolRefAttr()), root.getParentBlock()};
   };
   // A source with flipped fields is written through those fields.
   auto dest = sideOf(connect.getDest(), /*isSink=*/true);
@@ -4937,14 +5379,28 @@ static LogicalResult checkConnectColors(FConnectLike connect) {
         auto dType = type_cast<FIRRTLBaseType>(flipped ? srcLeaf : destLeaf);
         auto sType = type_cast<FIRRTLBaseType>(flipped ? destLeaf : srcLeaf);
         const auto &d = flipped ? src : dest;
+        auto sourceValue = flipped ? connect.getDest() : connect.getSrc();
         // The source color joined with the context color is what actually
         // reaches the destination.
         auto source = joinColors(sType.getColor(), d.context);
-        if (!source)
-          return connect.emitOpError()
-                 << "source color " << sType.getColor()
-                 << " is incomparable with the enclosing condition color "
-                 << d.context;
+        if (!source) {
+          SmallVector<ColorSource> conditions;
+          appendContextSources(connect, d.stop, conditions);
+          auto *condition =
+              llvm::find_if(conditions, [&](const ColorSource &c) {
+                return !joinColors(sType.getColor(), c.color);
+              });
+          assert(condition != conditions.end() &&
+                 "a source color with no join with the context color has "
+                 "none with one of its conditions");
+          auto diag = connect.emitOpError();
+          if (condition == conditions.end())
+            return diag;
+          auto read = ColorSource::read(sourceValue, "the source", "source");
+          read.color = sType.getColor();
+          read.leaf = path.str();
+          return emitSiblingColors(diag, read, *condition);
+        }
         if (isColorAtMostExistence(*source, dType.getColor(), d.region))
           return success();
         return emitLoss(*source, dType.getColor(), path);
@@ -5026,10 +5482,10 @@ static LogicalResult verifyAttachColors(AttachOp attach) {
   if (!colored)
     return success();
 
-  if (!context)
-    return attach.emitOpError()
-           << "is under 'when' conditions and layerblocks whose layer colors "
-              "are incomparable, so the attach exists in no build";
+  if (!context) {
+    auto diag = attach.emitOpError();
+    return emitContextSiblings(diag, attach);
+  }
 
   auto existence = operands.front().first;
   for (auto [index, operand] : llvm::enumerate(operands)) {
@@ -5358,9 +5814,10 @@ LogicalResult DriveOp::verify() {
   auto srcType = getSrc().getType();
   if (srcType.containsColor()) {
     auto ceil = getCeilColor(srcType);
-    if (!ceil)
-      return emitOpError("drives a socket with data whose leaves have sibling "
-                         "layer colors, which have no join");
+    if (!ceil) {
+      auto diag = emitOpError();
+      return emitSiblingLeaves(diag, ColorSource::read(getSrc(), "the data"));
+    }
     if (*ceil) {
       LayerSet dataColor;
       dataColor.insert(*ceil);
@@ -6134,10 +6591,12 @@ ParseResult IsTagOp::parse(OpAsmParser &parser, OperationState &result) {
       IntegerAttr::get(IntegerType::get(context, 32), *fieldIndex));
 
   auto color = getCeilColor(enumType);
-  if (!color)
-    return parser.emitError(parser.getNameLoc(),
-                            "enum has variants with sibling layer colors, "
-                            "which have no join");
+  if (!color) {
+    auto diag = parser.emitError(parser.getNameLoc());
+    emitSiblingLeaves(diag,
+                      ColorSource::read(result.operands.back(), "the input"));
+    return failure();
+  }
   result.addTypes(UIntType::get(context, 1, /*isConst=*/false, *color));
 
   return success();
@@ -6152,9 +6611,14 @@ FIRRTLType IsTagOp::inferReturnType(ValueRange operands, DictionaryAttr attrs,
   // collapses the enum to one leaf, which exists wherever any variant does.
   auto color =
       getCeilColor(type_cast<FIRRTLType>(adaptor.getInput().getType()));
-  if (!color)
-    return emitInferRetTypeError(
-        loc, "enum has variants with sibling layer colors, which have no join");
+  if (!color) {
+    if (loc) {
+      auto diag = mlir::emitError(*loc);
+      emitSiblingLeaves(diag,
+                        ColorSource::read(adaptor.getInput(), "the input"));
+    }
+    return {};
+  }
   return UIntType::get(attrs.getContext(), 1,
                        isConst(adaptor.getInput().getType()), *color);
 }
@@ -6443,9 +6907,13 @@ FIRRTLType TagExtractOp::inferReturnType(FIRRTLType input,
                                          std::optional<Location> loc) {
   auto inType = type_cast<FEnumType>(input);
   auto color = getCeilColor(inType);
-  if (!color)
-    return emitInferRetTypeError(
-        loc, "enum has variants with sibling layer colors, which have no join");
+  if (!color) {
+    if (loc) {
+      auto diag = mlir::emitError(*loc);
+      emitSiblingLeaves(diag, ColorSource::readType(inType, "the input"));
+    }
+    return {};
+  }
   return UIntType::get(inType.getContext(), inType.getTagWidth(), false,
                        *color);
 }
@@ -6697,12 +7165,47 @@ static FIRRTLType joinLeafColors(FIRRTLType type, FIRRTLType operand,
 }
 // NOLINTEND(misc-no-recursion)
 
-/// Report that two colors meeting in one leaf have no join.
-static void emitSiblingColors(Location loc, SymbolRefAttr lhs,
-                              SymbolRefAttr rhs) {
-  mlir::emitError(loc)
-      << "cannot combine values colored " << lhs << " and " << rhs
-      << ": the layer hierarchy is a tree, so these colors have no join";
+/// Report the operands that bring two colors with no join to one leaf of the
+/// result of an expression whose operands at `leafwise` indices reach the
+/// result leaf for leaf.  Operand `index` reaches a leaf leafwise that some
+/// other leafwise operand, or the inferred result type itself, gives a color
+/// with no join with its own.
+static void emitLeafwiseSiblings(Location loc, ValueRange operands,
+                                 unsigned index,
+                                 llvm::function_ref<bool(unsigned)> leafwise,
+                                 SymbolRefAttr resultColor) {
+  auto diag = mlir::emitError(loc);
+  auto type = type_cast<FIRRTLType>(operands[index].getType());
+  for (auto [other, operand] : llvm::enumerate(operands)) {
+    if (other == index || !leafwise(other))
+      continue;
+    std::optional<std::pair<ColoredLeaf, ColoredLeaf>> found;
+    (void)walkTypePairs(
+        type_cast<FIRRTLType>(operand.getType()), type,
+        [&](FIRRTLType lhs, FIRRTLType rhs, StringRef path, bool) {
+          auto lhsColor = getColor(lhs), rhsColor = getColor(rhs);
+          if (joinColors(lhsColor, rhsColor))
+            return success();
+          found = {{lhsColor, path.str()}, {rhsColor, path.str()}};
+          return failure();
+        });
+    if (!found)
+      continue;
+    auto lhs = readOperand(operand, other);
+    lhs.color = found->first.color;
+    lhs.leaf = found->first.path;
+    auto rhs = readOperand(operands[index], index);
+    rhs.color = found->second.color;
+    rhs.leaf = found->second.path;
+    emitSiblingColors(diag, lhs, rhs);
+    return;
+  }
+  // The inferred result type brings the other color.
+  ColorSource result;
+  result.color = resultColor;
+  result.leaf = "";
+  result.noun = "the result";
+  emitSiblingColors(diag, result, readOperand(operands[index], index));
 }
 
 FIRRTLType impl::joinOperandColors(FIRRTLType type, ValueRange operands,
@@ -6711,6 +7214,14 @@ FIRRTLType impl::joinOperandColors(FIRRTLType type, ValueRange operands,
   auto result = type;
   // The join of the colors of the operands reaching every leaf of the result.
   SymbolRefAttr color;
+  // The operand that brought `color`.
+  unsigned colorOperand = 0;
+
+  // Whether an operand reaches the result leaf for leaf.
+  auto leafwise = [&](unsigned index) {
+    return flow == ColorFlow::Leafwise ||
+           (flow == ColorFlow::Choice && index != 0);
+  };
 
   for (auto [index, operand] : llvm::enumerate(operands)) {
     auto operandType = type_dyn_cast<FIRRTLType>(operand.getType());
@@ -6723,8 +7234,7 @@ FIRRTLType impl::joinOperandColors(FIRRTLType type, ValueRange operands,
       continue;
 
     // An operand of the result's shape reaches each leaf from its own leaf.
-    if (flow == ColorFlow::Leafwise ||
-        (flow == ColorFlow::Choice && index != 0)) {
+    if (leafwise(index)) {
       std::optional<SiblingColors> siblings;
       auto joined = joinLeafColors(result, operandType, siblings);
       if (joined) {
@@ -6734,7 +7244,7 @@ FIRRTLType impl::joinOperandColors(FIRRTLType type, ValueRange operands,
       if (!loc)
         return {};
       if (siblings)
-        emitSiblingColors(*loc, siblings->first, siblings->second);
+        emitLeafwiseSiblings(*loc, operands, index, leafwise, siblings->first);
       else
         mlir::emitError(*loc)
             << "operand " << index << " of type " << operandType
@@ -6746,17 +7256,24 @@ FIRRTLType impl::joinOperandColors(FIRRTLType type, ValueRange operands,
     // Any other operand reaches every leaf of the result from all of its own.
     auto ceil = getCeilColor(operandType);
     if (!ceil) {
-      if (loc)
-        mlir::emitError(*loc) << "operand has leaves with sibling layer "
-                                 "colors, which have no join";
+      if (loc) {
+        auto diag = mlir::emitError(*loc);
+        emitSiblingLeaves(diag, readOperand(operand, index));
+      }
       return {};
     }
     auto joined = joinColors(color, *ceil);
     if (!joined) {
-      if (loc)
-        emitSiblingColors(*loc, color, *ceil);
+      if (loc) {
+        auto diag = mlir::emitError(*loc);
+        emitSiblingColors(diag,
+                          readOperand(operands[colorOperand], colorOperand),
+                          readOperand(operand, index));
+      }
       return {};
     }
+    if (*joined != color)
+      colorOperand = index;
     color = *joined;
   }
 
@@ -6774,13 +7291,24 @@ FIRRTLType impl::joinOperandColors(FIRRTLType type, ValueRange operands,
   auto colored = withColor(result, color);
   if (colored || !loc)
     return colored;
-  SymbolRefAttr sibling;
-  walkLeafColors(result, [&](SymbolRefAttr leaf) {
-    if (!sibling && !joinColors(color, leaf))
-      sibling = leaf;
-  });
-  assert(sibling && "a failed coloring must have a leaf of a sibling color");
-  emitSiblingColors(*loc, color, sibling);
+
+  // A leaf of the result has a color with no join with `color`.  It comes from
+  // a leafwise operand, from the element selected out of the first operand, or
+  // from the inferred result type itself.
+  auto diag = mlir::emitError(*loc);
+  auto lhs = readOperand(operands[colorOperand], colorOperand);
+  for (auto [index, operand] : llvm::enumerate(operands)) {
+    if (!leafwise(index) ||
+        !findLeafWithoutJoin(type_cast<FIRRTLType>(operand.getType()), color))
+      continue;
+    emitSiblingColors(diag, lhs, readOperand(operand, index));
+    return {};
+  }
+  std::string noun = "the result";
+  if (flow == ColorFlow::Element)
+    noun =
+        "an element of " + describeValue(operands[0], "", "", "operand 0").text;
+  emitSiblingColors(diag, lhs, ColorSource::readType(result, noun));
   return {};
 }
 
@@ -7000,10 +7528,13 @@ FIRRTLType AsSIntPrimOp::inferReturnType(FIRRTLType input,
   // wherever any leaf of the input does: its color is the join of the input's
   // leaf colors, not the meet.
   auto color = getCeilColor(input);
-  if (!color)
-    return emitInferRetTypeError(
-        loc, "operand has leaves with sibling layer colors, which have no "
-             "join");
+  if (!color) {
+    if (loc) {
+      auto diag = mlir::emitError(*loc);
+      emitSiblingLeaves(diag, ColorSource::readType(input, "the operand"));
+    }
+    return {};
+  }
   return SIntType::get(input.getContext(), width, base.isConst(), *color);
 }
 
@@ -7019,10 +7550,13 @@ FIRRTLType AsUIntPrimOp::inferReturnType(FIRRTLType input,
   // wherever any leaf of the input does: its color is the join of the input's
   // leaf colors, not the meet.
   auto color = getCeilColor(input);
-  if (!color)
-    return emitInferRetTypeError(
-        loc, "operand has leaves with sibling layer colors, which have no "
-             "join");
+  if (!color) {
+    if (loc) {
+      auto diag = mlir::emitError(*loc);
+      emitSiblingLeaves(diag, ColorSource::readType(input, "the operand"));
+    }
+    return {};
+  }
   return UIntType::get(input.getContext(), width, base.isConst(), *color);
 }
 
@@ -7500,10 +8034,10 @@ static LogicalResult verifyResultColors(Operation *op) {
     std::optional<SymbolRefAttr> joined;
     if (ceil)
       joined = joinColors(operandColor, *ceil);
-    if (!joined)
-      return op->emitOpError()
-             << "has operands with sibling layer colors, which have no join "
-                "for the result to carry";
+    if (!joined) {
+      auto diag = op->emitOpError();
+      return emitReadSiblings(diag, op, /*context=*/false);
+    }
     operandColor = *joined;
   }
   if (!operandColor)
@@ -8446,10 +8980,9 @@ LogicalResult LayerBlockOp::verify() {
           auto ceil = getCeilColor(type);
           if (ceil && joinColors(*ceil, layerName))
             continue;
-          auto diag = emitOpError()
-                      << "contains hardware whose layer color has no join "
-                         "with the layer block's layer";
-          diag.attachNote(op->getLoc()) << "hardware is defined here";
+          auto diag = emitOpError();
+          emitSiblingColors(diag, ColorSource::read(result, "hardware"),
+                            ColorSource::around(getOperation(), layerName));
           return WalkResult::interrupt();
         }
 
