@@ -13,6 +13,7 @@ set(CIRCT_HW_Sources
   HWTypeInterfaces.cpp
   HWTypes.cpp
   ModuleImplementation.cpp
+  InnerRefUserMap.cpp
   InnerSymbolTable.cpp
   PortConverter.cpp
   InferIntRangeInterfaceImpls.cpp

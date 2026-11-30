@@ -2,6 +2,7 @@ add_circt_unittest(CIRCTHWTests
   GraphFixture.cpp
   HWModuleTest.cpp
   InstanceGraphTest.cpp
+  InnerRefUserMapTest.cpp
   InstancePathTest.cpp
   MaterializerTest.cpp
   PortConverterTest.cpp
