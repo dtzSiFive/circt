@@ -18,6 +18,8 @@
 #include "circt/Dialect/FIRRTL/FIRRTLInstanceGraph.h"
 #include "circt/Dialect/FIRRTL/GatedClockConversion.h"
 #include "circt/Dialect/HW/HWInstanceGraph.h"
+#include "circt/Dialect/HW/HWOpInterfaces.h"
+#include "circt/Dialect/HW/InnerRefUserMap.h"
 #include "circt/Scheduling/Problems.h"
 #include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
 #include "mlir/Analysis/DataFlow/IntegerRangeAnalysis.h"
@@ -309,6 +311,110 @@ void FIRRTLGatedClockConversionPass::runOnOperation() {
 }
 
 //===----------------------------------------------------------------------===//
+// InnerRefUserMap
+//===----------------------------------------------------------------------===//
+
+namespace {
+struct TestInnerRefUsersPass
+    : public PassWrapper<TestInnerRefUsersPass, OperationPass<>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TestInnerRefUsersPass)
+
+  TestInnerRefUsersPass() = default;
+  TestInnerRefUsersPass(const TestInnerRefUsersPass &other)
+      : PassWrapper(other) {}
+
+  void runOnOperation() override;
+  StringRef getArgument() const override { return "test-inner-ref-users"; }
+  StringRef getDescription() const override {
+    return "Build an hw::InnerRefUserMap over an InnerRefNamespace and print "
+           "the users of every inner reference.  This pass is intended to be "
+           "used for testing purposes only.";
+  }
+  bool canScheduleOn(RegisteredOperationName opInfo) const override {
+    return isa<hw::InnerRefNamespaceLike>(opInfo);
+  }
+
+  Option<bool> walkTypes{*this, "walk-types",
+                         llvm::cl::desc("Search types for inner references"),
+                         llvm::cl::init(true)};
+  Option<bool> verify{*this, "verify",
+                      llvm::cl::desc("Check the map against a rebuilt one"),
+                      llvm::cl::init(true)};
+  Option<bool> print{*this, "print", llvm::cl::desc("Print the map"),
+                     llvm::cl::init(true)};
+};
+} // namespace
+
+/// Print `op` as its name followed by its symbol or instance name, if any.
+static void printInnerRefUser(llvm::raw_ostream &os, Operation *op) {
+  os << op->getName();
+  if (auto sym =
+          op->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName()))
+    os << " @" << sym.getValue();
+  else if (auto name = op->getAttrOfType<StringAttr>("name"))
+    os << " \"" << name.getValue() << "\"";
+}
+
+/// Print where `ref` resolves to in `ns`, briefly.
+static void printInnerRefTarget(llvm::raw_ostream &os,
+                                const hw::InnerRefNamespace &ns,
+                                hw::InnerRefAttr ref) {
+  auto *module = ns.symTable.lookup(ref.getModule());
+  if (!module || !module->hasTrait<OpTrait::InnerSymbolTable>()) {
+    os << "dangling";
+    return;
+  }
+  auto target =
+      ns.innerSymTables.getInnerSymbolTable(module).lookup(ref.getName());
+  if (!target) {
+    os << "dangling";
+    return;
+  }
+  if (target.isPort())
+    os << "port " << target.getPort();
+  else
+    os << target.getOp()->getName();
+  if (target.isField())
+    os << " field " << target.getField();
+}
+
+void TestInnerRefUsersPass::runOnOperation() {
+  auto *root = getOperation();
+  hw::InnerRefUserMap map(root, walkTypes);
+  if (verify && failed(map.verify()))
+    return signalPassFailure();
+  if (!print)
+    return markAllAnalysesPreserved();
+
+  // Resolution needs a symbol table; namespaces without one print no targets.
+  std::optional<SymbolTable> symbolTable;
+  if (root->hasTrait<OpTrait::SymbolTable>())
+    symbolTable.emplace(root);
+  hw::InnerSymbolTableCollection innerSymTables;
+
+  auto &os = llvm::errs();
+  os << "inner refs: " << map.getNumRefs() << ", users: " << map.getNumUsers()
+     << "\n";
+  for (auto module : map.getReferencedModules()) {
+    for (auto ref : map.getRefsInto(module)) {
+      os << ref;
+      if (symbolTable) {
+        os << " -> ";
+        printInnerRefTarget(
+            os, hw::InnerRefNamespace{*symbolTable, innerSymTables}, ref);
+      }
+      os << "\n";
+      for (auto *user : map.getUsers(ref)) {
+        os << "  ";
+        printInnerRefUser(os, user);
+        os << "\n";
+      }
+    }
+  }
+  markAllAnalysesPreserved();
+}
+
+//===----------------------------------------------------------------------===//
 // Comb IntRange Analysis
 //===----------------------------------------------------------------------===//
 
@@ -398,6 +504,9 @@ void registerAnalysisTestPasses() {
   });
   registerPass([]() -> std::unique_ptr<Pass> {
     return std::make_unique<TestCombIntegerRangeAnalysisPass>();
+  });
+  registerPass([]() -> std::unique_ptr<Pass> {
+    return std::make_unique<TestInnerRefUsersPass>();
   });
 }
 } // namespace test
