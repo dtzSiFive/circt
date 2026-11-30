@@ -13,6 +13,7 @@
 #include "circt/Dialect/FIRRTL/FIRRTLOps.h"
 #include "circt/Dialect/FIRRTL/Passes.h"
 #include "circt/Dialect/HW/HWAttributes.h"
+#include "circt/Dialect/HW/InnerRefUserMap.h"
 #include "circt/Dialect/HW/InnerSymbolTable.h"
 #include "mlir/IR/Threading.h"
 #include "mlir/Pass/Pass.h"
@@ -60,41 +61,18 @@ struct InnerSymbolDCEPass
   void runOnOperation() override;
 
 private:
-  void findInnerRefs(Attribute attr);
-  void insertInnerRef(InnerRefAttr innerRef);
-  void removeInnerSyms(FModuleLike mod);
-
-  DenseSet<std::pair<StringAttr, StringAttr>> innerRefs;
+  void removeInnerSyms(FModuleLike mod, const InnerRefUserMap &innerRefUsers);
 };
 
-/// Find all InnerRefAttrs inside a given Attribute.
-void InnerSymbolDCEPass::findInnerRefs(Attribute attr) {
-  // Check if this Attribute or any sub-Attributes are InnerRefAttrs.
-  attr.walk([&](Attribute subAttr) {
-    if (auto innerRef = dyn_cast<InnerRefAttr>(subAttr))
-      insertInnerRef(innerRef);
-  });
-}
-
-/// Add an InnerRefAttr to the set of all InnerRefAttrs.
-void InnerSymbolDCEPass::insertInnerRef(InnerRefAttr innerRef) {
-  StringAttr moduleName = innerRef.getModule();
-  StringAttr symName = innerRef.getName();
-
-  // Track total inner refs found.
-  ++numInnerRefsFound;
-
-  auto [iter, inserted] = innerRefs.insert({moduleName, symName});
-  if (!inserted)
-    return;
-
-  LLVM_DEBUG(llvm::dbgs() << DEBUG_TYPE << ": found reference to " << moduleName
-                          << "::" << symName << '\n';);
-}
-
 /// Remove all dead inner symbols from the specified module.
-void InnerSymbolDCEPass::removeInnerSyms(FModuleLike mod) {
+void InnerSymbolDCEPass::removeInnerSyms(FModuleLike mod,
+                                         const InnerRefUserMap &innerRefUsers) {
   auto moduleName = mod.getModuleNameAttr();
+
+  // Gather the referenced names without creating attributes for the others.
+  DenseSet<StringAttr> referenced;
+  for (auto ref : innerRefUsers.getRefsInto(moduleName))
+    referenced.insert(ref.getName());
 
   // Walk inner symbols, removing any not referenced.
   InnerSymbolTable::walkSymbols(
@@ -102,7 +80,7 @@ void InnerSymbolDCEPass::removeInnerSyms(FModuleLike mod) {
         ++numInnerSymbolsFound;
 
         // Check if the name is referenced by any InnerRef.
-        if (innerRefs.contains({moduleName, name}))
+        if (referenced.contains(name))
           return;
 
         dropSymbol(target);
@@ -116,22 +94,29 @@ void InnerSymbolDCEPass::removeInnerSyms(FModuleLike mod) {
 void InnerSymbolDCEPass::runOnOperation() {
   CircuitOp circuit = getOperation();
 
-  // Traverse the entire circuit once.
-  SmallVector<FModuleLike> modules;
-  circuit.walk([&](Operation *op) {
-    // Find all InnerRefAttrs.
-    for (NamedAttribute namedAttr : op->getAttrs())
-      findInnerRefs(namedAttr.getValue());
+  // Find all InnerRefAttrs, wherever they are held.
+  InnerRefUserMap innerRefUsers(circuit);
+  for (auto moduleName : innerRefUsers.getReferencedModules()) {
+    for (auto ref : innerRefUsers.getRefsInto(moduleName)) {
+      numInnerRefsFound += innerRefUsers.getUsers(ref).size();
+      LLVM_DEBUG(llvm::dbgs() << DEBUG_TYPE << ": found reference to "
+                              << moduleName << "::" << ref.getName() << '\n';);
+    }
+  }
 
-    // Collect all FModuleLike operations.
-    if (auto mod = dyn_cast<FModuleLike>(op))
+  // Collect all FModuleLike operations, without walking their bodies.
+  SmallVector<FModuleLike> modules;
+  circuit.walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (auto mod = dyn_cast<FModuleLike>(op)) {
       modules.push_back(mod);
+      return WalkResult::skip();
+    }
+    return WalkResult::advance();
   });
 
   // Traverse all FModuleOps in parallel, removing any InnerSymAttrs that are
   // dead code.
-  parallelForEach(&getContext(), modules,
-                  [&](FModuleLike mod) { removeInnerSyms(mod); });
-
-  innerRefs.clear();
+  parallelForEach(&getContext(), modules, [&](FModuleLike mod) {
+    removeInnerSyms(mod, innerRefUsers);
+  });
 }
