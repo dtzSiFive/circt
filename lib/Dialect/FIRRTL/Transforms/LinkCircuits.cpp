@@ -15,6 +15,8 @@
 #include "circt/Dialect/FIRRTL/FIRRTLOps.h"
 #include "circt/Dialect/FIRRTL/FIRRTLTypes.h"
 #include "circt/Dialect/FIRRTL/Passes.h"
+#include "circt/Support/Namespace.h"
+#include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -69,90 +71,124 @@ static DictionaryAttr transformAnnotationTarget(DictionaryAttr anno,
           })));
 }
 
-static LogicalResult mangleCircuitSymbols(CircuitOp circuit) {
-  auto circuitName = circuit.getNameAttr();
+static bool isPublicModule(Operation *op) {
+  auto module = dyn_cast<FModuleOp>(op);
+  return module && module.isPublic();
+}
 
-  llvm::MapVector<StringRef, Operation *> renameTable;
-  auto symbolTable = SymbolTable(circuit.getOperation());
-  auto manglePrivateSymbol = [&](SymbolOpInterface symbolOp) {
-    auto symbolName = symbolOp.getNameAttr();
-    auto newSymbolName =
-        StringAttr::get(symbolOp->getContext(),
-                        circuitName.getValue() + "_" + symbolName.getValue());
-    renameTable.insert(std::pair(symbolName.getValue(), symbolOp));
-    return symbolTable.rename(symbolOp, newSymbolName);
+/// Return true if the two extmodules declare the same external module, or if
+/// one is a parameterless placeholder for the other.
+static bool areMergeableExtModules(FExtModuleOp a, FExtModuleOp b) {
+  constexpr const StringRef attrsToCompare[] = {
+      "portDirections", "portSymbols", "portNames",
+      "portTypes",      "knownLayers", "layers",
   };
+  if (!all_of(attrsToCompare, [&](StringRef attr) {
+        return a->getAttr(attr) == b->getAttr(attr);
+      }))
+    return false;
+  auto aParams = a.getParameters();
+  auto bParams = b.getParameters();
+  if (aParams == bParams)
+    return a.getDefnameAttr() == b.getDefnameAttr();
+  // FIXME: definition and declaration may have different defname and
+  // declaration has no parameters.
+  return aParams.empty() || bParams.empty();
+}
 
-  for (auto &op : circuit.getOps()) {
-    auto symbolOp = dyn_cast<SymbolOpInterface>(op);
-    if (!symbolOp)
+/// Decide which symbols to rename before the circuits are merged.
+/// Private symbols are renamed if `mangleAll` is set or if another circuit uses
+/// the same name.
+/// Extmodules keep their names: they link by name.
+/// Private extmodules that cannot merge with the first extmodule of the same
+/// name are renamed, unless a public module defines that name.
+static LogicalResult planRenames(ArrayRef<CircuitOp> circuits, bool mangleAll,
+                                 SmallVectorImpl<SymbolOpInterface> &renames) {
+  llvm::MapVector<StringAttr, SmallVector<SymbolOpInterface, 2>> symbols;
+  for (auto circuit : circuits)
+    for (auto symbol : circuit.getOps<SymbolOpInterface>())
+      symbols[symbol.getNameAttr()].push_back(symbol);
+
+  for (auto &[name, ops] : symbols) {
+    bool collides = ops.size() > 1;
+    for (auto op : ops) {
+      if (isa<FExtModuleOp>(op) || !op.isPrivate())
+        continue;
+      if (mangleAll || collides)
+        renames.push_back(op);
+    }
+
+    if (llvm::any_of(ops, isPublicModule))
       continue;
+    FExtModuleOp first;
+    for (auto op : ops) {
+      auto extModule = dyn_cast<FExtModuleOp>(*op);
+      if (!extModule)
+        continue;
+      if (!first)
+        first = extModule;
+      else if (extModule.isPrivate() &&
+               !areMergeableExtModules(first, extModule))
+        renames.push_back(extModule);
+    }
+  }
+  return success();
+}
 
-    // Skip mangling for extmodules: they are declarations of external entities
-    // whose names must be preserved for cross-circuit linking resolution.
-    if (symbolOp.isPrivate() && !isa<FExtModuleOp>(symbolOp))
-      if (failed(manglePrivateSymbol(symbolOp)))
-        return failure();
+/// Rename symbols of one circuit to names unique across all circuits.
+static LogicalResult renameSymbols(CircuitOp circuit,
+                                   ArrayRef<SymbolOpInterface> renames,
+                                   Namespace &ns) {
+  if (renames.empty())
+    return success();
+
+  auto *context = circuit.getContext();
+  auto circuitName = circuit.getNameAttr();
+  SymbolTable symbolTable(circuit);
+  DenseMap<StringAttr, StringAttr> renamed;
+  for (auto op : renames) {
+    auto oldName = op.getNameAttr();
+    auto newName = StringAttr::get(
+        context, ns.newName(circuitName.getValue() + "_" + oldName.getValue()));
+    if (failed(symbolTable.rename(op, newName)))
+      return op->emitError("failed to rename private symbol");
+    renamed[oldName] = newName;
   }
 
-  circuit.walk([&](Operation *op) {
-    auto updateType = [&](Type type) -> Type {
-      if (auto cls = dyn_cast<ClassType>(type))
-        if (auto *newOp = renameTable.lookup(cls.getName()))
-          return ClassType::get(FlatSymbolRefAttr::get(newOp),
-                                cls.getElements());
-      return type;
-    };
-    auto updateTypeAttr = [&](Attribute attr) -> Attribute {
-      if (auto typeAttr = dyn_cast<TypeAttr>(attr)) {
-        auto newType = updateType(typeAttr.getValue());
-        if (newType != typeAttr.getValue())
-          return TypeAttr::get(newType);
-      }
-      return attr;
-    };
-    auto updateResults = [&](auto &&results) {
-      for (auto result : results)
-        if (auto newType = updateType(result.getType());
-            newType != result.getType())
-          result.setType(newType);
-    };
-
-    TypeSwitch<Operation *>(op)
-        .Case<CircuitOp>([&](CircuitOp circuit) {
-          SmallVector<Attribute> newAnnotations;
-          llvm::transform(
-              circuit.getAnnotationsAttr(), std::back_inserter(newAnnotations),
-              [&](Attribute attr) {
-                return transformAnnotationTarget(
-                    cast<DictionaryAttr>(attr), [&](TokenAnnoTarget &tokens) {
-                      if (auto *newModule = renameTable.lookup(tokens.module))
-                        tokens.module =
-                            cast<SymbolOpInterface>(newModule).getName();
-                      return tokens;
-                    });
-              });
-          circuit.setAnnotationsAttr(
-              ArrayAttr::get(circuit.getContext(), newAnnotations));
-        })
-        .Case<FObjectLike>([&](auto obj) {
-          auto resultTypeName = obj.getClassName();
-          if (auto *newOp = renameTable.lookup(resultTypeName))
-            obj.getResult().setType(dyn_cast<ClassOp>(newOp).getInstanceType());
-        })
-        .Case<FModuleOp>([&](FModuleOp module) {
-          SmallVector<Attribute> newPortTypes;
-          llvm::transform(module.getPortTypesAttr().getValue(),
-                          std::back_inserter(newPortTypes), updateTypeAttr);
-          module.setPortTypesAttr(
-              ArrayAttr::get(module->getContext(), newPortTypes));
-          updateResults(module.getBodyBlock()->getArguments());
-        })
-        .Case<InstanceOp>(
-            [&](InstanceOp instance) { updateResults(instance->getResults()); })
-        .Case<WireOp>([&](WireOp wire) { updateResults(wire->getResults()); })
-        .Default([](Operation *op) {});
+  // Class names inside types are not symbol uses.
+  // Rename them everywhere a type can appear.
+  mlir::AttrTypeReplacer replacer;
+  replacer.addReplacement([&](ClassType type) -> std::optional<Type> {
+    auto newName = renamed.lookup(type.getNameAttr().getAttr());
+    bool changed = false;
+    SmallVector<ClassElement> elements;
+    for (auto element : type.getElements()) {
+      auto newType = replacer.replace(element.type);
+      changed |= newType != element.type;
+      elements.emplace_back(element.name, newType, element.direction);
+    }
+    if (!newName && !changed)
+      return std::nullopt;
+    return ClassType::get(newName ? FlatSymbolRefAttr::get(newName)
+                                  : type.getNameAttr(),
+                          elements);
   });
+  circuit.walk([&](Operation *op) {
+    replacer.replaceElementsIn(op, /*replaceAttrs=*/true, /*replaceLocs=*/false,
+                               /*replaceTypes=*/true);
+  });
+
+  // Circuit annotation targets name modules by string.
+  SmallVector<Attribute> newAnnotations;
+  for (auto attr : circuit.getAnnotationsAttr())
+    newAnnotations.push_back(transformAnnotationTarget(
+        cast<DictionaryAttr>(attr), [&](TokenAnnoTarget &tokens) {
+          if (auto newName =
+                  renamed.lookup(StringAttr::get(context, tokens.module)))
+            tokens.module = newName.getValue();
+          return tokens;
+        }));
+  circuit.setAnnotationsAttr(ArrayAttr::get(context, newAnnotations));
   return success();
 }
 
@@ -216,11 +252,34 @@ static LogicalResult mergeLayer(LayerOp dst, LayerOp src) {
   return success();
 }
 
+/// Move the annotations of one extmodule to an equivalent one, without
+/// duplicating annotations they both carry.
+static void mergeExtModuleAnnotations(FExtModuleOp from, FExtModuleOp into) {
+  auto merge = [&](ArrayRef<Attribute> fromAnnos,
+                   ArrayRef<Attribute> intoAnnos) -> ArrayAttr {
+    SmallVector<Attribute> annos(intoAnnos);
+    for (auto anno : fromAnnos)
+      if (!llvm::is_contained(intoAnnos, anno))
+        annos.push_back(anno);
+    return ArrayAttr::get(into.getContext(), annos);
+  };
+  into.setAnnotationsAttr(merge(from.getAnnotationsAttr().getValue(),
+                                into.getAnnotationsAttr().getValue()));
+  if (from.getPortAnnotationsAttr().empty())
+    return;
+  SmallVector<Attribute> portAnnos;
+  for (size_t i = 0, e = into.getNumPorts(); i != e; ++i)
+    portAnnos.push_back(
+        merge(from.getAnnotationsForPort(i), into.getAnnotationsForPort(i)));
+  into.setPortAnnotationsAttr(ArrayAttr::get(into.getContext(), portAnnos));
+}
+
 /// Resolves symbol collisions during circuit merging. Handles:
 ///
 /// 1. Extmodule + module: declaration is removed in favor of the definition
 ///    if their port attributes match. The definition must be public.
-/// 2. Identical extmodules: duplicates are removed.
+/// 2. Mergeable extmodules: one is removed and its annotations move to the
+///    other.
 /// 3. Extmodule with empty parameters: the placeholder (without parameters)
 ///    is removed in favor of the fully-parameterized one.
 /// 4. Layers: recursively merged.
@@ -259,38 +318,31 @@ handleCollidingOps(SymbolOpInterface collidingOp, SymbolOpInterface incomingOp,
         "portDirections", "portSymbols", "portNames", "portTypes", "layers"};
     if (!all_of(attrsToCompare, [&](StringRef attr) {
           return definition->getAttr(attr) == declaration->getAttr(attr);
-        }))
-      return failure();
+        })) {
+      auto diag = declaration->emitError()
+                  << "cannot link extmodule " << declaration.getNameAttr()
+                  << " to its definition: ports differ";
+      diag.attachNote(definition.getLoc()) << "definition here";
+      return diag;
+    }
 
     declaration->erase();
     return declaration == incomingOp;
   }
 
   if (isa<FExtModuleOp>(collidingOp) && isa<FExtModuleOp>(incomingOp)) {
-    constexpr const StringRef attrsToCompare[] = {
-        "portDirections", "portSymbols", "portNames",
-        "portTypes",      "knownLayers", "layers",
-    };
-    if (!all_of(attrsToCompare, [&](StringRef attr) {
-          return collidingOp->getAttr(attr) == incomingOp->getAttr(attr);
-        }))
-      return failure();
-
-    auto collidingParams = collidingOp->getAttrOfType<ArrayAttr>("parameters");
-    auto incomingParams = incomingOp->getAttrOfType<ArrayAttr>("parameters");
-    if (collidingParams == incomingParams) {
-      if (collidingOp->getAttr("defname") != incomingOp->getAttr("defname"))
-        return failure();
-      incomingOp->erase();
-      return true;
-    }
-
-    // FIXME: definition and declaration may have different defname and
-    // decalration has no parameters
-    if (collidingParams.empty() || incomingParams.empty()) {
-      auto declaration = collidingParams.empty() ? collidingOp : incomingOp;
+    auto colliding = cast<FExtModuleOp>(collidingOp);
+    auto incoming = cast<FExtModuleOp>(incomingOp);
+    if (areMergeableExtModules(colliding, incoming)) {
+      // Keep the parameterized one if exactly one has parameters.
+      auto declaration = incoming;
+      auto kept = colliding;
+      if (colliding.getParameters().empty() &&
+          !incoming.getParameters().empty())
+        std::swap(declaration, kept);
+      mergeExtModuleAnnotations(declaration, kept);
       declaration->erase();
-      return declaration == incomingOp;
+      return declaration == incoming;
     }
   }
 
@@ -302,6 +354,12 @@ handleCollidingOps(SymbolOpInterface collidingOp, SymbolOpInterface incomingOp,
     return true;
   }
 
+  auto diag = incomingOp->emitError()
+              << incomingOp->getName() << " " << incomingOp.getNameAttr()
+              << " collides with a symbol of another circuit and cannot be "
+                 "linked to it";
+  diag.attachNote(collidingOp.getLoc())
+      << "colliding " << collidingOp->getName() << " here";
   return failure();
 }
 
@@ -312,20 +370,42 @@ LogicalResult LinkCircuitsPass::mergeCircuits() {
   for (CircuitOp circuitOp : module.getOps<CircuitOp>())
     circuits.push_back(circuitOp);
 
+  auto baseCircuit = llvm::find_if(circuits, [&](CircuitOp circuit) {
+    return circuit.getName() == baseCircuitName;
+  });
+  if (baseCircuit == circuits.end())
+    return module.emitError("base circuit '")
+           << baseCircuitName << "' not found";
+
+  if (!noMangle) {
+    SmallVector<SymbolOpInterface> renames;
+    if (failed(
+            planRenames(circuits, /*mangleAll=*/!mangleCollidingOnly, renames)))
+      return failure();
+    Namespace ns;
+    for (auto circuit : circuits)
+      for (auto symbol : circuit.getOps<SymbolOpInterface>())
+        ns.add(symbol.getName());
+    for (auto circuit : circuits) {
+      auto circuitRenames =
+          llvm::filter_to_vector(renames, [&](SymbolOpInterface op) {
+            return op->getParentOp() == circuit;
+          });
+      if (failed(renameSymbols(circuit, circuitRenames, ns)))
+        return failure();
+    }
+  }
+
   auto builder = OpBuilder(module);
   builder.setInsertionPointToEnd(module.getBody());
   auto mergedCircuit =
-      CircuitOp::create(builder, module.getLoc(),
+      CircuitOp::create(builder, baseCircuit->getLoc(),
                         StringAttr::get(&getContext(), baseCircuitName));
   SmallVector<Attribute> mergedAnnotations;
 
   llvm::DenseSet<Attribute> mergedLayers;
 
   for (auto circuit : circuits) {
-    if (!noMangle)
-      if (failed(mangleCircuitSymbols(circuit)))
-        return circuit->emitError("failed to mangle private symbol");
-
     llvm::DenseSet<Attribute> incomingLayers;
     collectLayerSymbols(circuit, incomingLayers);
 
@@ -353,9 +433,7 @@ LogicalResult LinkCircuitsPass::mergeCircuits() {
           auto opErased = handleCollidingOps(collidingOp, symbolOp,
                                              mergedLayers, incomingLayers);
           if (failed(opErased))
-            return mergedCircuit->emitError("has colliding symbol " +
-                                            symbolOp.getName() +
-                                            " which cannot be merged");
+            return failure();
           if (opErased.value())
             continue;
         }

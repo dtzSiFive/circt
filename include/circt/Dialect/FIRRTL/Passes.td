@@ -809,12 +809,20 @@ def LinkCircuits : Pass<"firrtl-link-circuits", "mlir::ModuleOp"> {
     This pass concatenates all circuits into one, iterates through all extmodules
     to find matching public module implementations, replacing them when possible
     and any remaining extmodules are treated as blackboxes.
+
+    Private symbols are renamed by prefixing the circuit name, so that private
+    symbols of different circuits do not collide.
+    Extmodules keep their names.
+    With `mangle-colliding-only`, only private symbols whose names are used by
+    another circuit are renamed.
   }];
   let options = [
     Option<"baseCircuitName", "base-circuit", "std::string", "",
       "The base circuit name.">,
     Option<"noMangle", "no-mangle", "bool", "false",
-      "Do not perform private symbol mangling.">
+      "Do not perform private symbol mangling.">,
+    Option<"mangleCollidingOnly", "mangle-colliding-only", "bool", "false",
+      "Only mangle private symbols whose names are used by another circuit.">
   ];
 }
 
