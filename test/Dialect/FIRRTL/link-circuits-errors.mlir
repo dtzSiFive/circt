@@ -189,3 +189,15 @@ module {
     firrtl.module @B() {}
   }
 }
+
+// -----
+
+module {
+  firrtl.circuit "A" attributes {select_inst_choice = ["Platform=FPGA"]} {
+    firrtl.module @A() {}
+  }
+  // expected-error @below {{circuit attribute 'select_inst_choice' differs from base circuit 'A'}}
+  firrtl.circuit "B" {
+    firrtl.module @B() {}
+  }
+}

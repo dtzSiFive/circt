@@ -164,13 +164,14 @@ module {
 // -----
 
 // Equivalent options and domains declared by several circuits merge.
-// CHECK-LABEL: firrtl.circuit "A"
+// Circuit configuration attributes carry over.
+// CHECK-LABEL: firrtl.circuit "A" attributes {select_inst_choice = ["Platform=FPGA"]}
 // CHECK-COUNT-1: firrtl.option @Platform
 // CHECK-COUNT-1: firrtl.domain @ClockDomain
 // CHECK-NOT:     firrtl.option @
 // CHECK-NOT:     firrtl.domain @
 module {
-  firrtl.circuit "A" {
+  firrtl.circuit "A" attributes {select_inst_choice = ["Platform=FPGA"]} {
     firrtl.option @Platform {
       firrtl.option_case @FPGA
       firrtl.option_case @ASIC
@@ -178,7 +179,7 @@ module {
     firrtl.domain @ClockDomain [#firrtl.domain.field<"name", !firrtl.string>]
     firrtl.module @A() {}
   }
-  firrtl.circuit "B" {
+  firrtl.circuit "B" attributes {select_inst_choice = ["Platform=FPGA"]} {
     firrtl.option @Platform {
       firrtl.option_case @FPGA
       firrtl.option_case @ASIC

@@ -515,6 +515,12 @@ handleCollidingOps(SymbolOpInterface collidingOp, SymbolOpInterface incomingOp,
   return failure();
 }
 
+/// The circuit attributes that configure the pipeline.
+/// Every circuit must agree on them.
+static constexpr StringLiteral circuitConfigAttrs[] = {
+    "enable_layers", "disable_layers", "default_layer_specialization",
+    "select_inst_choice"};
+
 LogicalResult LinkCircuitsPass::mergeCircuits() {
   auto module = getOperation();
 
@@ -528,6 +534,13 @@ LogicalResult LinkCircuitsPass::mergeCircuits() {
   if (baseCircuit == circuits.end())
     return module.emitError("base circuit '")
            << baseCircuitName << "' not found";
+
+  for (auto attrName : circuitConfigAttrs)
+    for (auto circuit : circuits)
+      if (circuit->getAttr(attrName) != (*baseCircuit)->getAttr(attrName))
+        return circuit.emitError("circuit attribute '")
+               << attrName << "' differs from base circuit '" << baseCircuitName
+               << "'";
 
   if (!noMangle) {
     SmallVector<SymbolOpInterface> renames;
@@ -553,6 +566,9 @@ LogicalResult LinkCircuitsPass::mergeCircuits() {
   auto mergedCircuit =
       CircuitOp::create(builder, baseCircuit->getLoc(),
                         StringAttr::get(&getContext(), baseCircuitName));
+  for (auto attrName : circuitConfigAttrs)
+    if (auto attr = (*baseCircuit)->getAttr(attrName))
+      mergedCircuit->setAttr(attrName, attr);
   SmallVector<Attribute> mergedAnnotations;
 
   llvm::DenseSet<Attribute> mergedLayers;
@@ -561,7 +577,6 @@ LogicalResult LinkCircuitsPass::mergeCircuits() {
     llvm::DenseSet<Attribute> incomingLayers;
     collectLayerSymbols(circuit, incomingLayers);
 
-    // TODO: other circuit attributes (such as enable_layers...)
     llvm::transform(circuit.getAnnotations().getValue(),
                     std::back_inserter(mergedAnnotations), [&](Attribute attr) {
                       return transformAnnotationTarget(
