@@ -809,10 +809,11 @@ def LinkCircuits : Pass<"firrtl-link-circuits", "mlir::ModuleOp"> {
     This pass concatenates all circuits into one, iterates through all extmodules
     to find matching public module implementations, replacing them when possible
     and any remaining extmodules are treated as blackboxes.
+    Extclasses are likewise replaced by the class of the same name.
 
     Private symbols are renamed by prefixing the circuit name, so that private
     symbols of different circuits do not collide.
-    Extmodules keep their names.
+    Extmodules, and classes that define an extclass, keep their names.
     With `mangle-colliding-only`, only private symbols whose names are used by
     another circuit are renamed.
   }];

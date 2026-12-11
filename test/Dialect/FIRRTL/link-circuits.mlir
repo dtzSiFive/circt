@@ -67,6 +67,63 @@ module {
 
 // -----
 
+// An extclass links to the class of the same name in another circuit.
+// The class keeps its name even when every private symbol is renamed.
+// CHECK-LABEL: firrtl.circuit "A"
+// CHECK-NOT:     firrtl.extclass
+// CHECK:         firrtl.module @A
+// CHECK:         firrtl.class private @Info(out %x: !firrtl.integer)
+// ALL-LABEL: firrtl.circuit "A"
+// ALL-NOT:     firrtl.extclass
+// ALL:         firrtl.class private @Info(out %x: !firrtl.integer)
+module {
+  firrtl.circuit "A" {
+    firrtl.extclass @Info(out x: !firrtl.integer)
+    firrtl.extmodule private @B(out info: !firrtl.class<@Info(out x: !firrtl.integer)>)
+    firrtl.module @A(out %x: !firrtl.integer) {
+      %b_info = firrtl.instance b @B(out info: !firrtl.class<@Info(out x: !firrtl.integer)>)
+      %0 = firrtl.object.subfield %b_info[x] : !firrtl.class<@Info(out x: !firrtl.integer)>
+      firrtl.propassign %x, %0 : !firrtl.integer
+    }
+  }
+  firrtl.circuit "B" {
+    firrtl.class private @Info(out %x: !firrtl.integer) {
+      %0 = firrtl.integer 1
+      firrtl.propassign %x, %0 : !firrtl.integer
+    }
+    firrtl.module @B(out %info: !firrtl.class<@Info(out x: !firrtl.integer)>) {
+      %0 = firrtl.object @Info(out x: !firrtl.integer)
+      firrtl.propassign %info, %0 : !firrtl.class<@Info(out x: !firrtl.integer)>
+    }
+  }
+}
+
+// -----
+
+// Trackers on an extmodule move to the module it links to.
+// CHECK-LABEL: firrtl.circuit "A"
+// CHECK:         hw.hierpath private @nla [@A::@b, @B]
+// CHECK:         firrtl.module @B(in %i: !firrtl.uint<1> [{class = "circt.tracker", id = distinct[0]<>}])
+// CHECK-SAME:      attributes {annotations = [{circt.nonlocal = @nla, class = "circt.tracker", id = distinct[1]<>}]}
+module {
+  firrtl.circuit "A" {
+    hw.hierpath private @nla [@A::@b, @B]
+    firrtl.extmodule private @B(in i: !firrtl.uint<1> [{class = "circt.tracker", id = distinct[0]<>}]) attributes {annotations = [{circt.nonlocal = @nla, class = "circt.tracker", id = distinct[1]<>}]}
+    firrtl.module @A(out %p: !firrtl.path, out %q: !firrtl.path) {
+      firrtl.instance b sym @b @B(in i: !firrtl.uint<1>)
+      %0 = firrtl.path reference distinct[0]<>
+      %1 = firrtl.path instance distinct[1]<>
+      firrtl.propassign %p, %0 : !firrtl.path
+      firrtl.propassign %q, %1 : !firrtl.path
+    }
+  }
+  firrtl.circuit "B" {
+    firrtl.module @B(in %i: !firrtl.uint<1>) {}
+  }
+}
+
+// -----
+
 // Extmodules that differ only in parameters are distinct blackboxes.
 // The later one is renamed; its defname is unchanged.
 // Equivalent extmodules merge, keeping the annotations of both.
@@ -101,5 +158,32 @@ module {
     firrtl.module @C() {
       firrtl.instance r @Reader()
     }
+  }
+}
+
+// -----
+
+// Equivalent options and domains declared by several circuits merge.
+// CHECK-LABEL: firrtl.circuit "A"
+// CHECK-COUNT-1: firrtl.option @Platform
+// CHECK-COUNT-1: firrtl.domain @ClockDomain
+// CHECK-NOT:     firrtl.option @
+// CHECK-NOT:     firrtl.domain @
+module {
+  firrtl.circuit "A" {
+    firrtl.option @Platform {
+      firrtl.option_case @FPGA
+      firrtl.option_case @ASIC
+    }
+    firrtl.domain @ClockDomain [#firrtl.domain.field<"name", !firrtl.string>]
+    firrtl.module @A() {}
+  }
+  firrtl.circuit "B" {
+    firrtl.option @Platform {
+      firrtl.option_case @FPGA
+      firrtl.option_case @ASIC
+    }
+    firrtl.domain @ClockDomain [#firrtl.domain.field<"name", !firrtl.string>]
+    firrtl.module @B() {}
   }
 }

@@ -22,6 +22,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Support/LLVM.h"
 #include "llvm/ADT/MapVector.h"
@@ -99,7 +100,8 @@ static bool areMergeableExtModules(FExtModuleOp a, FExtModuleOp b) {
 /// Decide which symbols to rename before the circuits are merged.
 /// Private symbols are renamed if `mangleAll` is set or if another circuit uses
 /// the same name.
-/// Extmodules keep their names: they link by name.
+/// Symbols that link by name are kept: extmodules, and classes that define an
+/// extclass of another circuit.
 /// Private extmodules that cannot merge with the first extmodule of the same
 /// name are renamed, unless a public module defines that name.
 static LogicalResult planRenames(ArrayRef<CircuitOp> circuits, bool mangleAll,
@@ -111,8 +113,25 @@ static LogicalResult planRenames(ArrayRef<CircuitOp> circuits, bool mangleAll,
 
   for (auto &[name, ops] : symbols) {
     bool collides = ops.size() > 1;
+    auto classes = llvm::count_if(
+        ops, [](SymbolOpInterface op) { return isa<ClassOp>(op); });
+    auto extClass = llvm::find_if(
+        ops, [](SymbolOpInterface op) { return isa<ExtClassOp>(op); });
+    bool hasExtClass = extClass != ops.end();
+    if (hasExtClass && classes > 1) {
+      auto diag = (*extClass)->emitError()
+                  << "extclass " << name
+                  << " matches a class in more than one circuit";
+      for (auto op : ops)
+        if (isa<ClassOp>(op))
+          diag.attachNote(op.getLoc()) << "class defined here";
+      return failure();
+    }
+
     for (auto op : ops) {
       if (isa<FExtModuleOp>(op) || !op.isPrivate())
+        continue;
+      if (isa<ClassOp>(op) && hasExtClass)
         continue;
       if (mangleAll || collides)
         renames.push_back(op);
@@ -252,6 +271,118 @@ static LogicalResult mergeLayer(LayerOp dst, LayerOp src) {
   return success();
 }
 
+/// Check that the ports of a declaration match the ports of the definition it
+/// links to.
+static LogicalResult checkPortsMatch(FModuleLike decl, FModuleLike def) {
+  auto mismatch = [&]() {
+    auto diag = decl->emitError()
+                << "cannot link " << decl->getName() << " "
+                << decl.getNameAttr() << " to its definition: ";
+    diag.attachNote(def.getLoc()) << "definition here";
+    return diag;
+  };
+  if (decl.getNumPorts() != def.getNumPorts())
+    return mismatch() << "declaration has " << decl.getNumPorts()
+                      << " ports, definition has " << def.getNumPorts();
+  for (size_t i = 0, e = decl.getNumPorts(); i != e; ++i) {
+    if (decl.getPortNameAttr(i) != def.getPortNameAttr(i))
+      return mismatch() << "port " << i << " is named "
+                        << decl.getPortNameAttr(i) << " in the declaration and "
+                        << def.getPortNameAttr(i) << " in the definition";
+    if (decl.getPortDirection(i) != def.getPortDirection(i))
+      return mismatch() << "port " << decl.getPortNameAttr(i)
+                        << " has a different direction";
+    if (decl.getPortType(i) != def.getPortType(i))
+      return mismatch() << "port " << decl.getPortNameAttr(i) << " has type "
+                        << decl.getPortType(i) << " in the declaration and "
+                        << def.getPortType(i) << " in the definition";
+  }
+  if (decl->getAttr("domainInfo") != def->getAttr("domainInfo"))
+    return mismatch() << "port domain associations differ";
+  return success();
+}
+
+/// Move the annotations of a declaration onto its definition.
+/// Only trackers move: they stand for paths that target the declaration from
+/// its own circuit.
+/// Any other annotation is refused because its meaning for a definition is
+/// unknown.
+static LogicalResult moveTrackers(FExtModuleOp decl, FModuleOp def) {
+  auto refuse = [&](Attribute anno) {
+    auto diag = decl.emitError()
+                << "cannot link extmodule " << decl.getNameAttr()
+                << " to its definition: annotation "
+                << cast<DictionaryAttr>(anno).get("class")
+                << " on the declaration cannot be moved to the definition";
+    diag.attachNote(def.getLoc()) << "definition here";
+    return diag;
+  };
+  auto isTracker = [](Attribute anno) {
+    return Annotation(anno).isClass("circt.tracker");
+  };
+
+  for (auto anno : decl.getAnnotationsAttr())
+    if (!isTracker(anno))
+      return refuse(anno);
+  for (size_t i = 0, e = decl.getNumPorts(); i != e; ++i)
+    for (auto anno : decl.getAnnotationsForPort(i))
+      if (!isTracker(anno))
+        return refuse(anno);
+
+  if (!decl.getPortSymbols().empty())
+    for (size_t i = 0, e = decl.getNumPorts(); i != e; ++i)
+      if (auto sym = decl.getPortSymbolAttr(i);
+          sym && sym != def.getPortSymbolAttr(i)) {
+        auto diag = decl.emitError()
+                    << "cannot link extmodule " << decl.getNameAttr()
+                    << " to its definition: port " << decl.getPortNameAttr(i)
+                    << " has inner symbol " << sym
+                    << " which the definition does not have";
+        diag.attachNote(def.getLoc()) << "definition here";
+        return diag;
+      }
+
+  if (!decl.getAnnotationsAttr().empty()) {
+    SmallVector<Attribute> annos(def.getAnnotationsAttr().getValue());
+    llvm::append_range(annos, decl.getAnnotationsAttr());
+    def.setAnnotationsAttr(ArrayAttr::get(def.getContext(), annos));
+  }
+
+  if (!decl.getPortAnnotationsAttr().empty()) {
+    SmallVector<Attribute> portAnnos;
+    for (size_t i = 0, e = def.getNumPorts(); i != e; ++i) {
+      SmallVector<Attribute> annos(def.getAnnotationsForPort(i));
+      llvm::append_range(annos, decl.getAnnotationsForPort(i));
+      portAnnos.push_back(ArrayAttr::get(def.getContext(), annos));
+    }
+    def.setPortAnnotationsAttr(ArrayAttr::get(def.getContext(), portAnnos));
+  }
+  return success();
+}
+
+/// Link an extmodule to the public module that defines it.
+static LogicalResult linkModule(FExtModuleOp decl, FModuleOp def) {
+  auto refuse = [&]() {
+    auto diag = decl.emitError()
+                << "cannot link extmodule " << decl.getNameAttr()
+                << " to its definition: ";
+    diag.attachNote(def.getLoc()) << "definition here";
+    return diag;
+  };
+  if (!def.isPublic())
+    return def.emitOpError("should be a public symbol");
+  if (!decl.getParameters().empty())
+    return refuse() << "a module has no parameters";
+  if (auto defname = decl.getDefnameAttr();
+      defname && defname != def.getNameAttr())
+    return refuse() << "its defname " << defname << " names a different module";
+  if (decl.getLayersAttr() != def.getLayersAttr())
+    return refuse() << "enabled layers differ";
+  if (failed(checkPortsMatch(decl, def)))
+    return failure();
+  return moveTrackers(decl, def);
+}
+
 /// Move the annotations of one extmodule to an equivalent one, without
 /// duplicating annotations they both carry.
 static void mergeExtModuleAnnotations(FExtModuleOp from, FExtModuleOp into) {
@@ -277,12 +408,16 @@ static void mergeExtModuleAnnotations(FExtModuleOp from, FExtModuleOp into) {
 /// Resolves symbol collisions during circuit merging. Handles:
 ///
 /// 1. Extmodule + module: declaration is removed in favor of the definition
-///    if their port attributes match. The definition must be public.
+///    if their ports match. The definition must be public. Trackers on the
+///    declaration move to the definition.
 /// 2. Mergeable extmodules: one is removed and its annotations move to the
 ///    other.
 /// 3. Extmodule with empty parameters: the placeholder (without parameters)
 ///    is removed in favor of the fully-parameterized one.
-/// 4. Layers: recursively merged.
+/// 4. Extclass + class: declaration is removed if their ports match.
+/// 5. Extclasses with matching ports: duplicates are removed.
+/// 6. Layers: recursively merged.
+/// 7. Other public symbols: duplicates are removed if they are equivalent.
 ///
 /// \param collidingOp The operation already present in the merged circuit
 /// \param incomingOp The operation being added from another circuit
@@ -305,26 +440,12 @@ handleCollidingOps(SymbolOpInterface collidingOp, SymbolOpInterface incomingOp,
       declaration = collidingOp;
     }
 
-    if (!definition.isPublic())
-      return definition->emitOpError("should be a public symbol");
-
     auto extModule = cast<FExtModuleOp>(declaration);
     const auto &layersToCheck =
         (definition == incomingOp) ? incomingLayers : mergedLayers;
-    if (failed(verifyKnownLayers(extModule, layersToCheck)))
+    if (failed(verifyKnownLayers(extModule, layersToCheck)) ||
+        failed(linkModule(extModule, cast<FModuleOp>(definition))))
       return failure();
-
-    constexpr const StringRef attrsToCompare[] = {
-        "portDirections", "portSymbols", "portNames", "portTypes", "layers"};
-    if (!all_of(attrsToCompare, [&](StringRef attr) {
-          return definition->getAttr(attr) == declaration->getAttr(attr);
-        })) {
-      auto diag = declaration->emitError()
-                  << "cannot link extmodule " << declaration.getNameAttr()
-                  << " to its definition: ports differ";
-      diag.attachNote(definition.getLoc()) << "definition here";
-      return diag;
-    }
 
     declaration->erase();
     return declaration == incomingOp;
@@ -346,10 +467,41 @@ handleCollidingOps(SymbolOpInterface collidingOp, SymbolOpInterface incomingOp,
     }
   }
 
+  if ((isa<ExtClassOp>(collidingOp) && isa<ClassOp>(incomingOp)) ||
+      (isa<ExtClassOp>(incomingOp) && isa<ClassOp>(collidingOp))) {
+    auto declaration = isa<ExtClassOp>(collidingOp) ? collidingOp : incomingOp;
+    auto definition = declaration == collidingOp ? incomingOp : collidingOp;
+    if (failed(checkPortsMatch(cast<FModuleLike>(*declaration),
+                               cast<FModuleLike>(*definition))))
+      return failure();
+    declaration->erase();
+    return declaration == incomingOp;
+  }
+
+  if (isa<ExtClassOp>(collidingOp) && isa<ExtClassOp>(incomingOp)) {
+    if (failed(checkPortsMatch(cast<FModuleLike>(*incomingOp),
+                               cast<FModuleLike>(*collidingOp))))
+      return failure();
+    incomingOp->erase();
+    return true;
+  }
+
   if (isa<LayerOp>(collidingOp) && isa<LayerOp>(incomingOp)) {
     if (failed(
             mergeLayer(cast<LayerOp>(collidingOp), cast<LayerOp>(incomingOp))))
       return failure();
+    incomingOp->erase();
+    return true;
+  }
+
+  // Domains, options, and the like are declared identically by every circuit
+  // that uses them.
+  if (collidingOp->getName() == incomingOp->getName() &&
+      collidingOp.isPublic() && incomingOp.isPublic() &&
+      !isa<FModuleOp>(collidingOp) &&
+      OperationEquivalence::isEquivalentTo(
+          collidingOp, incomingOp, OperationEquivalence::ignoreValueEquivalence,
+          /*markEquivalent=*/nullptr, OperationEquivalence::IgnoreLocations)) {
     incomingOp->erase();
     return true;
   }
