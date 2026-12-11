@@ -188,3 +188,16 @@ module {
     firrtl.module @B() {}
   }
 }
+
+// -----
+
+// Identical circuit annotations are kept once.
+// CHECK-LABEL: firrtl.circuit "A" attributes {annotations = [{class = "a"}, {class = "b", target = "~A|A"}, {class = "b", target = "~A|B"}]}
+module {
+  firrtl.circuit "A" attributes {annotations = [{class = "a"}, {class = "b", target = "~A|A"}]} {
+    firrtl.module @A() {}
+  }
+  firrtl.circuit "B" attributes {annotations = [{class = "a"}, {class = "b", target = "~B|B"}]} {
+    firrtl.module @B() {}
+  }
+}

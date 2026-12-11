@@ -577,15 +577,17 @@ LogicalResult LinkCircuitsPass::mergeCircuits() {
     llvm::DenseSet<Attribute> incomingLayers;
     collectLayerSymbols(circuit, incomingLayers);
 
-    llvm::transform(circuit.getAnnotations().getValue(),
-                    std::back_inserter(mergedAnnotations), [&](Attribute attr) {
-                      return transformAnnotationTarget(
-                          cast<DictionaryAttr>(attr),
-                          [&](TokenAnnoTarget &tokens) {
-                            tokens.circuit = mergedCircuit.getName();
-                            return tokens;
-                          });
-                    });
+    // Circuits that share configuration carry the same circuit annotations.
+    // Keep one copy of each.
+    for (auto attr : circuit.getAnnotations()) {
+      auto anno = transformAnnotationTarget(
+          cast<DictionaryAttr>(attr), [&](TokenAnnoTarget &tokens) {
+            tokens.circuit = mergedCircuit.getName();
+            return tokens;
+          });
+      if (!llvm::is_contained(mergedAnnotations, anno))
+        mergedAnnotations.push_back(anno);
+    }
 
     // reconstruct symbol table after each merge
     auto mergedSymbolTable = SymbolTable(mergedCircuit.getOperation());
