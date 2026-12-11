@@ -823,7 +823,9 @@ def LinkCircuits : Pass<"firrtl-link-circuits", "mlir::ModuleOp"> {
     Option<"noMangle", "no-mangle", "bool", "false",
       "Do not perform private symbol mangling.">,
     Option<"mangleCollidingOnly", "mangle-colliding-only", "bool", "false",
-      "Only mangle private symbols whose names are used by another circuit.">
+      "Only mangle private symbols whose names are used by another circuit.">,
+    Option<"internalize", "internalize", "bool", "false",
+      "Make the public modules of circuits other than the base private.">
   ];
 }
 

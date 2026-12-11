@@ -1,5 +1,6 @@
 // RUN: circt-opt %s --pass-pipeline='builtin.module(firrtl-link-circuits{base-circuit=A mangle-colliding-only=true})' --split-input-file | FileCheck %s
 // RUN: circt-opt %s --pass-pipeline='builtin.module(firrtl-link-circuits{base-circuit=A})' --split-input-file | FileCheck %s --check-prefix=ALL
+// RUN: circt-opt %s --pass-pipeline='builtin.module(firrtl-link-circuits{base-circuit=A mangle-colliding-only=true internalize=true})' --split-input-file | FileCheck %s --check-prefix=INT
 
 // Only private symbols whose names collide are renamed.
 // CHECK-LABEL: firrtl.circuit "A"
@@ -15,6 +16,10 @@
 // ALL:         firrtl.module private @A_Unique()
 // ALL:         firrtl.module private @A_Helper()
 // ALL:         firrtl.module private @B_Helper()
+// Internalizing makes the public modules of other circuits private.
+// INT-LABEL: firrtl.circuit "A"
+// INT:         firrtl.module @A()
+// INT:         firrtl.module private @B()
 module {
   firrtl.circuit "A" {
     firrtl.module private @Unique() {}
