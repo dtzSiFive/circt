@@ -877,6 +877,81 @@ static LogicalResult routeAnnotationFiles(MLIRContext &context,
   return success();
 }
 
+/// Refuse to link if a full reset domain reaches an extmodule that links to a
+/// module of another input.
+/// Full resets are added before the link, so that module would not get one.
+static LogicalResult checkFullResetDomains(mlir::ModuleOp module) {
+  llvm::DenseMap<StringAttr, firrtl::FModuleOp> publicModules;
+  for (auto circuit : module.getOps<firrtl::CircuitOp>())
+    for (auto fmodule : circuit.getOps<firrtl::FModuleOp>())
+      if (fmodule.isPublic())
+        publicModules[fmodule.getNameAttr()] = fmodule;
+
+  for (auto circuit : module.getOps<firrtl::CircuitOp>()) {
+    SymbolTable symbolTable(circuit);
+    auto isFullReset = [](Attribute anno) {
+      return firrtl::Annotation(anno).isClass(firrtl::fullResetAnnoClass);
+    };
+
+    // Collect the modules that hold a full reset, before or after annotation
+    // lowering.
+    SmallVector<Operation *> worklist;
+    if (auto annos = circuit->getAttrOfType<ArrayAttr>(firrtl::rawAnnotations))
+      for (auto anno : annos)
+        if (auto target =
+                cast<DictionaryAttr>(anno).getAs<StringAttr>("target");
+            target && isFullReset(anno)) {
+          auto canonical = firrtl::canonicalizeTarget(target.getValue());
+          if (auto tokens = firrtl::tokenizePath(canonical))
+            if (auto *root = symbolTable.lookup(tokens->module))
+              worklist.push_back(root);
+        }
+    for (auto fmodule : circuit.getOps<firrtl::FModuleOp>()) {
+      bool hasFullReset =
+          llvm::any_of(fmodule.getPortAnnotations(), [&](Attribute annos) {
+            return llvm::any_of(cast<ArrayAttr>(annos), isFullReset);
+          });
+      fmodule.walk([&](Operation *op) {
+        hasFullReset |=
+            firrtl::AnnotationSet(op).hasAnnotation(firrtl::fullResetAnnoClass);
+      });
+      if (hasFullReset)
+        worklist.push_back(fmodule);
+    }
+
+    // Walk down from them to the extmodules that other inputs define.
+    llvm::DenseSet<Operation *> visited;
+    while (!worklist.empty()) {
+      auto *current = worklist.pop_back_val();
+      if (!visited.insert(current).second)
+        continue;
+      auto result = current->walk([&](igraph::InstanceOpInterface inst) {
+        for (auto name :
+             inst.getReferencedModuleNamesAttr().getAsRange<StringAttr>()) {
+          auto *target = symbolTable.lookup(name);
+          if (!isa_and_nonnull<firrtl::FExtModuleOp>(target)) {
+            if (target)
+              worklist.push_back(target);
+            continue;
+          }
+          auto definition = publicModules.lookup(name);
+          if (!definition)
+            continue;
+          auto diag = inst.emitError("cannot link ")
+                      << name << " under a full reset: "
+                      << "its definition in another input would not be reset";
+          diag.attachNote(definition.getLoc()) << "definition here";
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      });
+      if (result.wasInterrupted())
+        return failure();
+    }
+  }
+  return success();
+}
+
 /// Parse every input into its own circuit, then compile them together, linking
 /// them into the circuit of the first input after lowering each to low FIRRTL.
 /// The `sourceMgr` holds one buffer per input, in order.
@@ -921,7 +996,8 @@ static LogicalResult parseAndLinkInputs(
   if (!baseCircuit)
     return module->emitError("no FIRRTL circuit to link");
 
-  if (failed(routeAnnotationFiles(context, *module, baseCircuit, sourceMgr)))
+  if (failed(routeAnnotationFiles(context, *module, baseCircuit, sourceMgr)) ||
+      failed(checkFullResetDomains(*module)))
     return failure();
 
   firtoolOptions.setLinkLowFIRRTL(true);

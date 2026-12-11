@@ -3,6 +3,8 @@
 ; RUN: firtool %t/Rec.fir %t/RecBack.fir --verify-diagnostics
 ; RUN: firtool %t/Mismatch.fir %t/WireNote.fir --verify-diagnostics
 ; RUN: firtool %t/UnderLayer.fir %t/HasLayer.fir --verify-diagnostics
+; RUN: firtool %t/FullReset.fir %t/WireNote.fir --verify-diagnostics
+; RUN: firtool %t/FullResetElsewhere.fir %t/Wire.fir -o /dev/null
 ; RUN: not firtool %t/Mismatch.fir %t/Mismatch.fir 2>&1 | FileCheck %s --check-prefix=DUP
 
 ; Each input passes the checks alone; linking reveals the errors.
@@ -98,3 +100,45 @@ circuit HasLayer :
     ; expected-note @below {{illegal layerblock here}}
     layerblock L :
       printf(clock, UInt<1>(1), "hi\n")
+
+;--- FullReset.fir
+FIRRTL version 7.0.0
+circuit FullReset : %[[{"class": "circt.FullResetAnnotation", "target": "~FullReset|FullReset>reset", "resetType": "async"}]]
+  extmodule Wire :
+    input i : UInt<1>
+    output o : UInt<1>
+  public module FullReset :
+    input reset : AsyncReset
+    input i : UInt<1>
+    output o : UInt<1>
+    ; expected-error @below {{cannot link "Wire" under a full reset: its definition in another input would not be reset}}
+    inst w of Wire
+    connect w.i, i
+    connect o, w.o
+
+;--- FullResetElsewhere.fir
+FIRRTL version 7.0.0
+circuit FullResetElsewhere : %[[{"class": "circt.FullResetAnnotation", "target": "~FullResetElsewhere|Child>reset", "resetType": "async"}]]
+  extmodule Wire :
+    input i : UInt<1>
+    output o : UInt<1>
+  module Child :
+    input clock : Clock
+    input reset : AsyncReset
+    input i : UInt<1>
+    output o : UInt<1>
+    reg r : UInt<1>, clock
+    connect r, i
+    connect o, r
+  public module FullResetElsewhere :
+    input clock : Clock
+    input reset : AsyncReset
+    input i : UInt<1>
+    output o : UInt<1>
+    inst c of Child
+    connect c.clock, clock
+    connect c.reset, reset
+    connect c.i, i
+    inst w of Wire
+    connect w.i, c.o
+    connect o, w.o
